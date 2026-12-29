@@ -58,22 +58,24 @@ The two reference suites use the installed `fzf` executable. The terminal and sh
 
 ## Benchmarks against fzf 0.74.5
 
-b4b had the lower median in 2 of 10 workloads. It took 40% less time on the dense 100,000-match case and 21% less time on empty input, a difference of 0.72 ms. The largest losses were single-worker fuzzy matching at 2.61× fzf’s time and the extended query with zero matches at 2.43×. The million-row fuzzy search took 26% longer at the median and 38% longer at p90.
+b4b had the lower median in 6 of 10 workloads. It took 26% less time on the million-row fuzzy search and 56% less time on the dense sorted match. The largest remaining gaps were the extended query with zero matches at 1.72× fzf’s time and the unsorted exact stream at 1.61×. Single-worker fuzzy matching took 1.06× fzf’s time.
 
-Apple M3, 8 CPU cores, 16 GiB RAM, macOS 27.2.1. b4b 0.1.0 built from `3d02261` with Blood 0.0.23, compared with Homebrew fzf 0.74.5. Each case used the same deterministic synthetic input and 15 timed runs per program. Run order varied within each pair. Output bytes and exit status matched in every case. Times include process startup, reading, matching, sorting when enabled, and writing to `/dev/null`.
+In the original single-worker profile, fuzzy scoring and character normalization accounted for about 75% of samples. The matcher now skips scoring when a candidate cannot contain the query as a subsequence, starts each scoring row at the earliest possible match, and skips normalization for ASCII characters.
+
+Apple M3, 8 CPU cores, 16 GiB RAM, macOS 27.2.1. b4b 0.1.0 built from `0f1acdb` with Blood 0.0.23, compared with Homebrew fzf 0.74.5. Each case used the same deterministic synthetic input and 11 timed runs per program. Run order varied within each pair. Output bytes and exit status matched in every case. Times include process startup, reading, matching, sorting when enabled, and writing to `/dev/null`.
 
 | Workload | Rows | Matches | b4b median | fzf median | b4b / fzf | b4b p90 | fzf p90 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Empty input | 0 | 0 | 2.70 ms | 3.42 ms | 0.79× | 3.46 ms | 4.21 ms |
-| Small fuzzy | 1,000 | 310 | 4.51 ms | 4.19 ms | 1.08× | 4.74 ms | 4.31 ms |
-| Fuzzy path | 100,000 | 31,000 | 52.13 ms | 44.46 ms | 1.17× | 54.30 ms | 44.82 ms |
-| Fuzzy path, one worker | 100,000 | 31,000 | 204.99 ms | 78.46 ms | 2.61× | 208.45 ms | 81.27 ms |
-| Extended query, matches | 100,000 | 22,286 | 40.24 ms | 36.94 ms | 1.09× | 44.11 ms | 37.34 ms |
-| Extended query, zero matches | 100,000 | 0 | 33.04 ms | 13.62 ms | 2.43× | 39.47 ms | 13.90 ms |
-| Regex-delimited fields | 100,000 | 22,000 | 65.62 ms | 47.43 ms | 1.38× | 68.80 ms | 51.81 ms |
-| Unsorted exact stream | 100,000 | 19,000 | 58.31 ms | 34.49 ms | 1.69× | 58.68 ms | 34.77 ms |
-| Dense sorted match | 100,000 | 100,000 | 67.26 ms | 112.20 ms | 0.60× | 69.72 ms | 114.77 ms |
-| Million-row fuzzy | 1,000,000 | 310,000 | 548.51 ms | 435.18 ms | 1.26× | 622.63 ms | 451.58 ms |
+| Empty input | 0 | 0 | 3.50 ms | 4.63 ms | 0.76× | 4.33 ms | 5.48 ms |
+| Small fuzzy | 1,000 | 310 | 3.94 ms | 5.30 ms | 0.74× | 4.65 ms | 5.89 ms |
+| Fuzzy path | 100,000 | 31,000 | 33.78 ms | 49.22 ms | 0.69× | 38.85 ms | 50.34 ms |
+| Fuzzy path, one worker | 100,000 | 31,000 | 85.80 ms | 80.75 ms | 1.06× | 89.59 ms | 83.93 ms |
+| Extended query, matches | 100,000 | 22,286 | 30.94 ms | 39.49 ms | 0.78× | 35.21 ms | 42.39 ms |
+| Extended query, zero matches | 100,000 | 0 | 26.15 ms | 15.17 ms | 1.72× | 26.96 ms | 15.66 ms |
+| Regex-delimited fields | 100,000 | 22,000 | 58.61 ms | 49.92 ms | 1.17× | 65.92 ms | 56.90 ms |
+| Unsorted exact stream | 100,000 | 19,000 | 57.40 ms | 35.62 ms | 1.61× | 58.61 ms | 35.97 ms |
+| Dense sorted match | 100,000 | 100,000 | 52.00 ms | 117.17 ms | 0.44× | 53.58 ms | 123.76 ms |
+| Million-row fuzzy | 1,000,000 | 310,000 | 352.92 ms | 479.13 ms | 0.74× | 361.32 ms | 496.05 ms |
 
 These measurements cover filter-mode wall time on one machine with warmed input files. They do not measure interactive latency, peak memory, other platforms, or real-world corpus variation. Values above 1× in the ratio column favor fzf.
 
@@ -81,7 +83,7 @@ To reproduce the benchmark from a release build:
 
 ```sh
 blood build --release -o b4b
-python3 scripts/benchmark.py ./b4b --fzf fzf --runs 15
+python3 scripts/benchmark.py ./b4b --fzf fzf --runs 11
 ```
 
 ## Project site

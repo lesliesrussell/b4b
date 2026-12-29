@@ -70,22 +70,23 @@
 
     <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-heading">
       <h2 id="benchmarks-heading">Benchmarks against fzf.</h2>
-      <p>b4b had the lower median in 2 of 10 workloads. It took 40% less time on the dense 100,000-match case and 21% less time on empty input, a difference of 0.72 ms. The largest losses were single-worker fuzzy matching at 2.61× fzf’s time and the extended query with zero matches at 2.43×. The million-row fuzzy search took 26% longer at the median and 38% longer at p90.</p>
-      <p>Apple M3, 8 CPU cores, 16 GiB RAM, macOS 27.2.1. b4b 0.1.0 built from 3d02261 with Blood 0.0.23, compared with Homebrew fzf 0.74.5. Each case used the same deterministic synthetic input and 15 timed runs per program. Run order varied within each pair. Output bytes and exit status matched in every case. Times include process startup, reading, matching, sorting when enabled, and writing to /dev/null.</p>
+      <p>b4b had the lower median in 6 of 10 workloads. It took 26% less time on the million-row fuzzy search and 56% less time on the dense sorted match. The largest remaining gaps were the extended query with zero matches at 1.72× fzf’s time and the unsorted exact stream at 1.61×. Single-worker fuzzy matching took 1.06× fzf’s time.</p>
+      <p>In the original single-worker profile, fuzzy scoring and character normalization accounted for about 75% of samples. The matcher now skips scoring when a candidate cannot contain the query as a subsequence, starts each scoring row at the earliest possible match, and skips normalization for ASCII characters.</p>
+      <p>Apple M3, 8 CPU cores, 16 GiB RAM, macOS 27.2.1. b4b 0.1.0 built from 0f1acdb with Blood 0.0.23, compared with Homebrew fzf 0.74.5. Each case used the same deterministic synthetic input and 11 timed runs per program. Run order varied within each pair. Output bytes and exit status matched in every case. Times include process startup, reading, matching, sorting when enabled, and writing to /dev/null.</p>
       <div class="benchmark-table" tabindex="0" role="region" aria-label="Filter benchmark results">
         <table aria-label="Filter benchmark wall time by workload">
           <thead><tr><th scope="col">Workload</th><th scope="col">Rows</th><th scope="col">Matches</th><th scope="col">b4b median</th><th scope="col">fzf median</th><th scope="col">b4b / fzf</th><th scope="col">b4b p90</th><th scope="col">fzf p90</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Empty input</th><td>0</td><td>0</td><td>2.70 ms</td><td>3.42 ms</td><td>0.79×</td><td>3.46 ms</td><td>4.21 ms</td></tr>
-            <tr><th scope="row">Small fuzzy</th><td>1,000</td><td>310</td><td>4.51 ms</td><td>4.19 ms</td><td>1.08×</td><td>4.74 ms</td><td>4.31 ms</td></tr>
-            <tr><th scope="row">Fuzzy path</th><td>100,000</td><td>31,000</td><td>52.13 ms</td><td>44.46 ms</td><td>1.17×</td><td>54.30 ms</td><td>44.82 ms</td></tr>
-            <tr><th scope="row">Fuzzy path, one worker</th><td>100,000</td><td>31,000</td><td>204.99 ms</td><td>78.46 ms</td><td>2.61×</td><td>208.45 ms</td><td>81.27 ms</td></tr>
-            <tr><th scope="row">Extended query, matches</th><td>100,000</td><td>22,286</td><td>40.24 ms</td><td>36.94 ms</td><td>1.09×</td><td>44.11 ms</td><td>37.34 ms</td></tr>
-            <tr><th scope="row">Extended query, zero matches</th><td>100,000</td><td>0</td><td>33.04 ms</td><td>13.62 ms</td><td>2.43×</td><td>39.47 ms</td><td>13.90 ms</td></tr>
-            <tr><th scope="row">Regex-delimited fields</th><td>100,000</td><td>22,000</td><td>65.62 ms</td><td>47.43 ms</td><td>1.38×</td><td>68.80 ms</td><td>51.81 ms</td></tr>
-            <tr><th scope="row">Unsorted exact stream</th><td>100,000</td><td>19,000</td><td>58.31 ms</td><td>34.49 ms</td><td>1.69×</td><td>58.68 ms</td><td>34.77 ms</td></tr>
-            <tr><th scope="row">Dense sorted match</th><td>100,000</td><td>100,000</td><td>67.26 ms</td><td>112.20 ms</td><td>0.60×</td><td>69.72 ms</td><td>114.77 ms</td></tr>
-            <tr><th scope="row">Million-row fuzzy</th><td>1,000,000</td><td>310,000</td><td>548.51 ms</td><td>435.18 ms</td><td>1.26×</td><td>622.63 ms</td><td>451.58 ms</td></tr>
+            <tr><th scope="row">Empty input</th><td>0</td><td>0</td><td>3.50 ms</td><td>4.63 ms</td><td>0.76×</td><td>4.33 ms</td><td>5.48 ms</td></tr>
+            <tr><th scope="row">Small fuzzy</th><td>1,000</td><td>310</td><td>3.94 ms</td><td>5.30 ms</td><td>0.74×</td><td>4.65 ms</td><td>5.89 ms</td></tr>
+            <tr><th scope="row">Fuzzy path</th><td>100,000</td><td>31,000</td><td>33.78 ms</td><td>49.22 ms</td><td>0.69×</td><td>38.85 ms</td><td>50.34 ms</td></tr>
+            <tr><th scope="row">Fuzzy path, one worker</th><td>100,000</td><td>31,000</td><td>85.80 ms</td><td>80.75 ms</td><td>1.06×</td><td>89.59 ms</td><td>83.93 ms</td></tr>
+            <tr><th scope="row">Extended query, matches</th><td>100,000</td><td>22,286</td><td>30.94 ms</td><td>39.49 ms</td><td>0.78×</td><td>35.21 ms</td><td>42.39 ms</td></tr>
+            <tr><th scope="row">Extended query, zero matches</th><td>100,000</td><td>0</td><td>26.15 ms</td><td>15.17 ms</td><td>1.72×</td><td>26.96 ms</td><td>15.66 ms</td></tr>
+            <tr><th scope="row">Regex-delimited fields</th><td>100,000</td><td>22,000</td><td>58.61 ms</td><td>49.92 ms</td><td>1.17×</td><td>65.92 ms</td><td>56.90 ms</td></tr>
+            <tr><th scope="row">Unsorted exact stream</th><td>100,000</td><td>19,000</td><td>57.40 ms</td><td>35.62 ms</td><td>1.61×</td><td>58.61 ms</td><td>35.97 ms</td></tr>
+            <tr><th scope="row">Dense sorted match</th><td>100,000</td><td>100,000</td><td>52.00 ms</td><td>117.17 ms</td><td>0.44×</td><td>53.58 ms</td><td>123.76 ms</td></tr>
+            <tr><th scope="row">Million-row fuzzy</th><td>1,000,000</td><td>310,000</td><td>352.92 ms</td><td>479.13 ms</td><td>0.74×</td><td>361.32 ms</td><td>496.05 ms</td></tr>
           </tbody>
         </table>
       </div>

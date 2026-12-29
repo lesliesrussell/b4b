@@ -90,10 +90,10 @@ HTTP CONTROL
 
 BENCHMARKS
     Against fzf 0.74.5 on an Apple M3, b4b had the lower median in
-    2 of 10 filter workloads. Dense sorted output took 67.26 ms
-    versus 112.20 ms. Single-worker fuzzy took 204.99 ms versus
-    78.46 ms, and million-row fuzzy took 548.51 ms versus 435.18 ms.
-    All benchmark outputs and exit codes matched.
+    6 of 10 filter workloads. Million-row fuzzy matching took 352.92 ms
+    versus 479.13 ms. The largest remaining gaps were the zero-match
+    extended query (26.15 ms versus 15.17 ms) and the unsorted exact
+    stream (57.40 ms versus 35.62 ms). All outputs and exit codes matched.
 
     Full results, methodology, and reproduction instructions:
     https://lesliesrussell.github.io/b4b/#benchmarks
