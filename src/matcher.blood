@@ -233,7 +233,7 @@ fn scan(candidate: str, scheme: i32) -> Vec<Letter> {
 
 fn matches_at(term: Term, at: u64, letter: Letter, use_all_case_mappings: bool = true) -> bool {
     let ch = if term.insensitive && (use_all_case_mappings || letter.kind == 5) { letter.lower } else { letter.scalar }
-    if term.normalize { ch = normal_scalar(ch) }
+    if term.normalize && ch >= 128 { ch = normal_scalar(ch) }
     ch == term.pattern[at]
 }
 
@@ -417,6 +417,17 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
 
     if width == 1 { return fuzzy_single(term, letters, size, backward) }
 
+    // Reject impossible subsequences before allocating the scoring rows.
+    // The first occurrence of each prefix also bounds where that row can start.
+    let starts = Vec.with_capacity<u64>(width)
+    for j in 0..length {
+        if matches_at(term, starts.len(), letters[j], false) {
+            starts.push(j)
+            if starts.len() == width { break }
+        }
+    }
+    if starts.len() != width { return .None }
+
     // Each row adds one query character. Each column scores the best run
     // through that position, including the cost of skipping the last letter.
     let previous = Vec.filled<Run>(length, EMPTY_RUN)
@@ -428,8 +439,9 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
     for i in 0..width {
         let left = EMPTY_RUN
         let any = false
-        if trace { for _ in 0..i { cells.push(EMPTY_RUN) } }
-        for j in i..length {
+        let start = starts[i]
+        if trace { for _ in 0..start { cells.push(EMPTY_RUN) } }
+        for j in start..length {
             let result = EMPTY_RUN
             let letter = letters[j]
             if left.score > NO_SCORE {
