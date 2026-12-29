@@ -16,7 +16,7 @@
     <div class="shell masthead-inner">
       <a class="wordmark" href="#top" aria-label="b4b home"><span aria-hidden="true">b<span>4</span>b</span></a>
       <nav aria-label="Main navigation">
-        <a href="#features">Features</a><a href="#demo">Demo</a><a href="#build">Get started <span aria-hidden="true">↗</span></a>
+        <a href="#features">Features</a><a href="#demo">Demo</a><a href="#benchmarks">Benchmarks</a><a href="#build">Get started <span aria-hidden="true">↗</span></a>
       </nav>
     </div>
   </header>
@@ -43,7 +43,7 @@
       </div>
       <div class="feature-grid">
         <article><span class="symbol" aria-hidden="true">⌕</span><h3>Search as you type</h3><p>Find subsequences, match exact text, or combine terms. Results can appear while a producer is still writing to the pipe.</p></article>
-        <article><span class="symbol" aria-hidden="true">▣</span><h3>Pick in the terminal</h3><p>Mark multiple results, preview the focused item, and bind keys to reload candidates or run commands. Open the picker in a tmux popup.</p></article>
+        <article><span class="symbol" aria-hidden="true">▣</span><h3>Pick in the terminal</h3><p>Mark multiple results, preview the focused item, and bind keys to reload candidates or run commands. Open the picker in a tmux or Zellij popup.</p></article>
         <article><span class="symbol" aria-hidden="true">⇥</span><h3>Script the results</h3><p>Use <code>--filter</code> for noninteractive searches, select fields on output, or pass NUL-delimited records between commands.</p></article>
       </div>
     </section>
@@ -68,12 +68,37 @@
       </div>
     </section>
 
+    <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-heading">
+      <h2 id="benchmarks-heading">Benchmarks against fzf.</h2>
+      <p>b4b had the lower median in 2 of 10 workloads. It took 40% less time on the dense 100,000-match case and 21% less time on empty input, a difference of 0.72 ms. The largest losses were single-worker fuzzy matching at 2.61× fzf’s time and the extended query with zero matches at 2.43×. The million-row fuzzy search took 26% longer at the median and 38% longer at p90.</p>
+      <p>Apple M3, 8 CPU cores, 16 GiB RAM, macOS 27.2.1. b4b 0.1.0 built from 3d02261 with Blood 0.0.23, compared with Homebrew fzf 0.74.5. Each case used the same deterministic synthetic input and 15 timed runs per program. Run order varied within each pair. Output bytes and exit status matched in every case. Times include process startup, reading, matching, sorting when enabled, and writing to /dev/null.</p>
+      <div class="benchmark-table" tabindex="0" role="region" aria-label="Filter benchmark results">
+        <table aria-label="Filter benchmark wall time by workload">
+          <thead><tr><th scope="col">Workload</th><th scope="col">Rows</th><th scope="col">Matches</th><th scope="col">b4b median</th><th scope="col">fzf median</th><th scope="col">b4b / fzf</th><th scope="col">b4b p90</th><th scope="col">fzf p90</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Empty input</th><td>0</td><td>0</td><td>2.70 ms</td><td>3.42 ms</td><td>0.79×</td><td>3.46 ms</td><td>4.21 ms</td></tr>
+            <tr><th scope="row">Small fuzzy</th><td>1,000</td><td>310</td><td>4.51 ms</td><td>4.19 ms</td><td>1.08×</td><td>4.74 ms</td><td>4.31 ms</td></tr>
+            <tr><th scope="row">Fuzzy path</th><td>100,000</td><td>31,000</td><td>52.13 ms</td><td>44.46 ms</td><td>1.17×</td><td>54.30 ms</td><td>44.82 ms</td></tr>
+            <tr><th scope="row">Fuzzy path, one worker</th><td>100,000</td><td>31,000</td><td>204.99 ms</td><td>78.46 ms</td><td>2.61×</td><td>208.45 ms</td><td>81.27 ms</td></tr>
+            <tr><th scope="row">Extended query, matches</th><td>100,000</td><td>22,286</td><td>40.24 ms</td><td>36.94 ms</td><td>1.09×</td><td>44.11 ms</td><td>37.34 ms</td></tr>
+            <tr><th scope="row">Extended query, zero matches</th><td>100,000</td><td>0</td><td>33.04 ms</td><td>13.62 ms</td><td>2.43×</td><td>39.47 ms</td><td>13.90 ms</td></tr>
+            <tr><th scope="row">Regex-delimited fields</th><td>100,000</td><td>22,000</td><td>65.62 ms</td><td>47.43 ms</td><td>1.38×</td><td>68.80 ms</td><td>51.81 ms</td></tr>
+            <tr><th scope="row">Unsorted exact stream</th><td>100,000</td><td>19,000</td><td>58.31 ms</td><td>34.49 ms</td><td>1.69×</td><td>58.68 ms</td><td>34.77 ms</td></tr>
+            <tr><th scope="row">Dense sorted match</th><td>100,000</td><td>100,000</td><td>67.26 ms</td><td>112.20 ms</td><td>0.60×</td><td>69.72 ms</td><td>114.77 ms</td></tr>
+            <tr><th scope="row">Million-row fuzzy</th><td>1,000,000</td><td>310,000</td><td>548.51 ms</td><td>435.18 ms</td><td>1.26×</td><td>622.63 ms</td><td>451.58 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>These measurements cover filter-mode wall time on one machine with warmed input files. They do not measure interactive latency, peak memory, other platforms, or real-world corpus variation. Values above 1× in the ratio column favor fzf.</p>
+      <p><a href="https://github.com/lesliesrussell/b4b#benchmarks-against-fzf-0745">Reproduce the benchmark on GitHub</a></p>
+    </section>
+
     <section class="shell build" id="build" aria-labelledby="build-heading">
       <div>
         <p class="kicker">Get started</p>
         <h2 id="build-heading">Build from source.</h2>
-        <p>From the project directory, build with Blood 0.0.23 and run b4b in a POSIX terminal. The native release build has been verified on macOS.</p>
-        <details><summary>How close is it to fzf?</summary><p>b4b covers core matching, the interactive picker, and scripting workflows. Compatibility is partial. Advanced layouts, some binding actions, Zellij popups, and native Windows support remain open.</p></details>
+        <p>Build with Blood 0.0.23. The picker runs in a controlling terminal on macOS and Linux and uses the Windows console on Windows.</p>
+        <details><summary>How close is it to fzf?</summary><p>b4b is developed against fzf 0.74.5 using its public command-line behavior. It supports interactive and scripted search, streaming previews and reloads, shell integrations, and a native Windows console.</p></details>
       </div>
       <div class="command">
         <div class="command-bar"><span>Build and run</span><button type="button" id="copy-command" hidden>Copy</button></div>

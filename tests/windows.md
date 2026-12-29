@@ -22,3 +22,5 @@ clang --target=x86_64-pc-windows-msvc -fuse-ld=lld \
   tests/windows.c -o /tmp/windows-tests.exe -lkernel32
 wine /tmp/windows-tests.exe "$(winepath -w /tmp/b4b-test.exe)"
 ```
+
+The [published fzf benchmarks](https://lesliesrussell.github.io/b4b/#benchmarks) measure macOS filter performance. Windows harness results cover console behavior.

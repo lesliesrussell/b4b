@@ -88,6 +88,16 @@ HTTP CONTROL
     a child command. Non-loopback addresses require FZF_API_KEY.
     Send the key in the X-API-Key header.
 
+BENCHMARKS
+    Against fzf 0.74.5 on an Apple M3, b4b had the lower median in
+    2 of 10 filter workloads. Dense sorted output took 67.26 ms
+    versus 112.20 ms. Single-worker fuzzy took 204.99 ms versus
+    78.46 ms, and million-row fuzzy took 548.51 ms versus 435.18 ms.
+    All benchmark outputs and exit codes matched.
+
+    Full results, methodology, and reproduction instructions:
+    https://lesliesrussell.github.io/b4b/#benchmarks
+
 EXIT STATUS
     0   Accepted a record or printed a successful result
     1   No matching record

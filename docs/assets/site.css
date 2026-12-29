@@ -103,3 +103,16 @@ footer { background: var(--b4b-bg-surface); border-top: 1px solid var(--b4b-red-
   .feature-grid article + article { border-left: 0; border-top: 1px solid var(--b4b-red-alert); }
   .footer-inner { flex-wrap: wrap; padding-block: 16px; gap: 12px; }
 }
+
+.benchmarks { padding-block: clamp(42px, 7vw, 88px); border-bottom: 2px solid var(--b4b-border-dried); }
+.benchmarks p { max-width: 76ch; }
+.benchmark-table { overflow-x: auto; margin-block: 24px; border: 2px solid var(--b4b-red-alert); box-shadow: 6px 6px var(--b4b-red-oxblood); }
+.benchmark-table table { width: 100%; min-width: 820px; border-collapse: collapse; font: .85rem/1.45 var(--mono); }
+.benchmark-table th, .benchmark-table td { padding: 9px 12px; text-align: right; white-space: nowrap; }
+.benchmark-table th:first-child { text-align: left; }
+.benchmark-table thead { background: var(--b4b-teal-shadow); }
+.benchmark-table tbody tr:nth-child(odd) { background: var(--b4b-bg-surface); }
+.benchmark-table tbody tr + tr { border-top: 1px solid var(--b4b-border-dried); }
+@media (max-width: 560px) {
+  .masthead nav { flex-wrap: wrap; justify-content: flex-end; }
+}
