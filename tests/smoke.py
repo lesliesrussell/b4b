@@ -28,6 +28,38 @@ class Case:
 
 CASES = (
     Case(
+        "explicit empty delimiter splits Unicode scalars",
+        ("--delimiter=", "--accept-nth=2,-1", "-f", ""),
+        "é水a\n🙂λz\n".encode(),
+        "水a\nλz\n".encode(),
+    ),
+    Case(
+        "regex delimiter skips empty match adjacent to a consuming match",
+        ("--delimiter=a*", "--accept-nth=2,-1", "-f", ""),
+        b"abc\naaaaa\n",
+        b"bc\n\n",
+    ),
+    Case(
+        "regex delimiter accepts case flags, noncapturing groups and whitespace classes",
+        ("--delimiter=(?i)(?:[\\s:]|x)+", "--accept-nth=-1", "-f", ""),
+        b"firstX: SECOND\t\nleft x right\n",
+        b"SECOND\nright\n",
+    ),
+    Case(
+        "terminal delimiter strips only one suffix from a full projection",
+        ("--delimiter=:", "--accept-nth=..", "-f", ""),
+        b"a:b:\na:::\n",
+        b"a:b\na::\n",
+    ),
+    Case(
+        "negative range start with positive end is rejected",
+        ("--accept-nth=-2..2", "-f", ""),
+        b"a b c\n",
+        b"",
+        status=2,
+        diagnostic=b"invalid format",
+    ),
+    Case(
         "long option and score ordering",
         ("--filter=abc", "--print-query"),
         b"a_b_c\nabc\nabz\nxabcx\n",
@@ -74,6 +106,12 @@ CASES = (
         ("--filter=foo", "--ansi", "--print-query"),
         b"\x1b[31mfoo\x1b[0m\n\x1b[32mfood\x1b[0m\n",
         b"foo\nfoo\nfood\n",
+    ),
+    Case(
+        "ANSI input preserves a truncated sequence's text and handles backspace",
+        ("--filter=", "--ansi"),
+        b"abc\x08def\nprefix\x1b[31\nend\x1b\n",
+        b"abdef\nprefix31\nend\x1b\n",
     ),
     Case(
         "field template and tail preserve original ordinal",

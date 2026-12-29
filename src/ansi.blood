@@ -1,0 +1,420 @@
+namespace b4b.ansi
+
+pub struct Event {
+    offset: u64,
+    sequence: str,
+    reset: bool,
+}
+
+pub struct Text {
+    plain: str,
+    events: Vec<Event>,
+}
+
+priv fn parameters_safe(input: str, from: u64, to: u64) -> bool {
+    if to - from > 96u64 { return false }
+    for at in from..to {
+        let c = input.byte(at)
+        if c != 58u8 && c != 59u8 && (c < 48u8 || c > 57u8) { return false }
+    }
+    true
+}
+
+priv fn control_sequence(input: str, start: u64, offset: u64, mut events: Vec<Event>) -> u64 {
+    let at = start
+    while at < input.len() {
+        let c = input.byte(at)
+        if c >= 64u8 && c <= 126u8 {
+            if c == 109u8 && parameters_safe(input, start, at) {
+                let parameters = input[start..at]
+                events.push(Event {
+                    offset, sequence: "\x1b[${parameters}m",
+                    reset: parameters.is_empty() || parameters == "0" || parameters == "00",
+                })
+            }
+            return at + 1u64
+        }
+        if c < 32u8 || c >= 127u8 { break }
+        at += 1u64
+    }
+    at
+}
+
+priv fn end_control_string(input: str, start: u64, bell: bool) -> u64 {
+    let at = start
+    while at < input.len() {
+        let c = input.byte(at)
+        if c == 7u8 && bell { return at + 1u64 }
+        if at + 1u64 < input.len() {
+            let next = input.byte(at + 1u64)
+            if (c == 27u8 && next == 92u8) || (c == 194u8 && next == 156u8) { return at + 2u64 }
+        }
+        at += 1u64
+    }
+    at
+}
+
+pub fn parse(input: str) -> Text {
+    let plain = ""
+    let events = Vec.new<Event>()
+    let at = 0u64
+    let start = 0u64
+    while at < input.len() {
+        let c = input.byte(at)
+        let following = if at + 1u64 < input.len() { input.byte(at + 1u64) } else { 0u8 }
+        if c == 27u8 || (c == 194u8 && following >= 128u8 && following <= 159u8) {
+            plain.push(input[start..at])
+            if (c == 27u8 && following == 91u8) || (c == 194u8 && following == 155u8) {
+                at = control_sequence(input, at + 2u64, plain.len(), mut events)
+            } else if (c == 27u8 && (following == 93u8 || following == 80u8 || following == 88u8 || following == 94u8 || following == 95u8))
+                || (c == 194u8 && (following == 144u8 || following == 152u8 || following == 157u8 || following == 158u8 || following == 159u8)) {
+                at = end_control_string(input, at + 2u64, (c == 27u8 && following == 93u8) || (c == 194u8 && following == 157u8))
+            } else if c == 194u8 {
+                at += 2u64
+            } else {
+                at += 1u64
+                while at < input.len() && input.byte(at) >= 32u8 && input.byte(at) <= 47u8 { at += 1u64 }
+                if at < input.len() && input.byte(at) >= 48u8 && input.byte(at) <= 126u8 { at += 1u64 }
+            }
+            start = at
+        } else {
+            at += 1u64
+        }
+    }
+    plain.push(input[start..input.len()])
+    Text { plain, events }
+}
+
+/// Strip display controls for matching and accepted output. Keep an incomplete
+/// escape's argument bytes so an interrupted producer does not lose text.
+pub fn input_text(input: str) -> str {
+    let output = ""
+    let at = 0u64
+    while at < input.len() {
+        let byte = input.byte(at)
+        if byte == 14u8 || byte == 15u8 {
+            at += 1u64
+        } else if byte == 27u8 && at + 1u64 < input.len() {
+            let code = input.byte(at + 1u64)
+            if code == 91u8 {
+                let end = at + 2u64
+                while end < input.len() && input.byte(end) >= 32u8 && input.byte(end) <= 63u8 { end += 1u64 }
+                if end < input.len() && input.byte(end) >= 64u8 && input.byte(end) <= 126u8 && input.byte(end) != 91u8 {
+                    at = end + 1u64
+                } else { at += 2u64 }
+            } else if code == 93u8 {
+                let end = end_control_string(input, at + 2u64, true)
+                let found = end > at + 2u64 && (input.byte(end - 1u64) == 7u8
+                    || (end > 1u64 && input.byte(end - 2u64) == 27u8 && input.byte(end - 1u64) == 92u8))
+                at = if found { end } else { at + 2u64 }
+            } else if code == 40u8 || code == 41u8 {
+                at += 2u64
+                if at < input.len() {
+                    let next = input.byte(at)
+                    if (next >= 65u8 && next <= 90u8) || (next >= 97u8 && next <= 122u8) { at += 1u64 }
+                    else if next >= 48u8 && next <= 57u8 && at + 1u64 < input.len() {
+                        let reset = input[at + 1u64..input.len()]
+                        if reset.contains("\x1b(B") || reset.contains("\x1b)B") {
+                            at = input.next_grapheme(at + 1u64)
+                        }
+                    }
+                }
+            } else if code == 92u8 {
+                at += 2u64
+                if at < input.len() {
+                    let next = input.byte(at)
+                    if (next >= 48u8 && next <= 57u8) || (next >= 65u8 && next <= 90u8)
+                        || (next >= 97u8 && next <= 122u8) { at += 1u64 }
+                }
+            } else if code >= 32u8 && code <= 126u8 {
+                at += 2u64
+            } else {
+                output.push("\x1b")
+                at += 1u64
+            }
+        } else {
+            let next = at + std.text.decode_char(input, at).len
+            if next < input.len() && input.byte(next) == 8u8 && byte != 8u8 {
+                at = next + 1u64
+            } else {
+                output.push(input[at..next])
+                at = next
+            }
+        }
+    }
+    output
+}
+
+priv fn advance_style(mut style: str, event: Event) {
+    if event.reset || style.len() + event.sequence.len() > 4096u64 { style = "" }
+    style.push(event.sequence)
+}
+
+pub fn carry(previous: str, events: Vec<Event>) -> str {
+    let style = previous.clone()
+    for event in events {
+        if event.reset { style = "" }
+        else { advance_style(mut style, event) }
+    }
+    style
+}
+
+/// Emit an already-sanitized range of plain text with only the extracted SGR.
+/// Highlights use offsets relative to this visible range.
+pub fn paint(mut out: str, input: Text, start: u64, end: u64, backdrop: str,
+             highlights: Vec<b4b.matcher.Region>, highlight: str)
+    requires start <= end && end <= input.plain.len() {
+    let style = ""
+    let cursor = start
+    let event_index = 0u64
+    let mark_index = 0u64
+    let active = false
+    while event_index < input.events.len() && input.events[event_index].offset <= start {
+        advance_style(mut style, input.events[event_index])
+        event_index += 1u64
+    }
+    out.push(style)
+    while cursor < end {
+        let relative = cursor - start
+        if mark_index < highlights.len() && relative == highlights[mark_index].end {
+            if active {
+                out.push("\x1b[0m")
+                out.push(backdrop)
+                out.push(style)
+            }
+            active = false
+            mark_index += 1u64
+        }
+        if mark_index < highlights.len() && relative == highlights[mark_index].start {
+            active = true
+            out.push(highlight)
+        }
+        while event_index < input.events.len() && input.events[event_index].offset == cursor {
+            let event = input.events[event_index]
+            advance_style(mut style, event)
+            out.push(event.sequence)
+            if active { out.push(highlight) }
+            event_index += 1u64
+        }
+        let next_event = if event_index < input.events.len() { input.events[event_index].offset } else { end }
+        let next_mark = if mark_index < highlights.len() {
+            start + if active { highlights[mark_index].end } else { highlights[mark_index].start }
+        } else { end }
+        let next = std.num.min(end, std.num.min(next_event, next_mark))
+        out.push(input.plain[cursor..next])
+        cursor = next
+    }
+    out.push("\x1b[0m")
+}
+
+test "SGR is retained while cursor, title and clipboard escapes are removed" {
+    let raw = "\x1b[31mred\x1b[999;999H!\x1b]52;c;bad\x07\x1b[0mplain"
+    let parsed = parse(raw)
+    assert parsed.plain == "red!plain"
+    assert parsed.events.len() == 2
+    let out = ""
+    paint(mut out, parsed, 1u64, 4u64, "", [], "")
+    assert out == "\x1b[31med!\x1b[0m"
+}
+
+test "styled input retained across tail compaction and reload append" {
+    let input = b4b.source.records("old\n\x1b[31mred\x1b[0m\n", 10u8, true)
+    let latest = b4b.source.cap_input(move input, 0u64, 1u64)
+    assert latest.items[0] == "red"
+    assert latest.ansi_records.lookup(0u64) == .Some("\x1b[31mred\x1b[0m")
+    let replacement = b4b.source.records("\x1b[32mgreen\x1b[0m\n", 10u8, true)
+    b4b.source.merge(mut latest, move replacement)
+    assert latest.items[1] == "green"
+    assert latest.ansi_records.lookup(1u64) == .Some("\x1b[32mgreen\x1b[0m")
+}
+
+test "ANSI remains active between plain records and incremental reload fragments" {
+    let input = b4b.source.records("\x1b[35mone\ntwo\n", 10u8, true)
+    assert input.ansi_records.lookup(1u64) == .Some("\x1b[35mtwo")
+    let next = b4b.source.records_following("three\n\x1b[0mfour\nfive\n", 10u8, true, input.ansi_tail)
+    assert next.ansi_records.lookup(0u64) == .Some("\x1b[35mthree")
+    assert next.ansi_records.lookup(2u64).is_none()
+    assert next.items[2] == "five"
+}
+
+pub struct Graphic {
+    offset: u64,
+    sequence: str,
+}
+
+priv struct KittyChunk {
+    head: bool,
+    more: bool,
+    sequence: str,
+}
+
+priv fn image_number(text: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > 7u64 { return false }
+    for at in 0u64..text.len() {
+        let c = text.byte(at)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    (std.num.parse_u64(text) ?? max + 1u64) <= max
+}
+
+priv fn kitty_chunk(contents: str) -> Option<KittyChunk> {
+    let boundary = contents.find(";") ?? contents.len()
+    if boundary == contents.len() { return .None }
+    let payload = contents[boundary + 1u64..contents.len()]
+    if payload.is_empty() || payload.len() > 1048576u64 { return .None }
+    for at in 0u64..payload.len() {
+        let c = payload.byte(at)
+        if !(c >= 65u8 && c <= 90u8) && !(c >= 97u8 && c <= 122u8)
+            && !(c >= 48u8 && c <= 57u8) && c != 43u8 && c != 47u8 && c != 61u8 { return .None }
+    }
+    let keys = ""
+    let settings = ""
+    let head = false
+    let more = false
+    for entry in contents[0u64..boundary].clone().split(",") {
+        if entry.len() < 3u64 || entry.byte(1u64) != 61u8 { return .None }
+        let key = entry[0u64..1u64]
+        let value = entry[2u64..entry.len()]
+        if keys.contains(key) { return .None }
+        keys.push(key)
+        match key {
+            "a" => { if value != "T" { return .None }; head = true },
+            "t" => { if value != "d" { return .None } },
+            "m" => {
+                if value != "0" && value != "1" { return .None }
+                more = value == "1"
+            },
+            "q" => { if !image_number(value, 2u64) { return .None }; continue },
+            "C" => { if !image_number(value, 1u64) { return .None }; continue },
+            "f" => { if value != "24" && value != "32" && value != "100" { return .None } },
+            "o" => { if value != "z" { return .None } },
+            "s" | "v" | "x" | "y" | "w" | "h" | "c" | "r" | "X" | "Y" => {
+                if !image_number(value, 4096u64) { return .None }
+            },
+            _ => { return .None },
+        }
+        if !settings.is_empty() { settings.push(",") }
+        settings.push(entry)
+    }
+    if !head && keys != "m" { return .None }
+    if head { settings.push(",q=2,C=1") }
+    .Some(KittyChunk { head, more, sequence: "\x1b_G${settings};${payload}\x1b\\" })
+}
+
+priv fn sixel_safe(contents: str) -> bool {
+    let boundary = contents.find("q") ?? contents.len()
+    if boundary == contents.len() || boundary > 24u64 || contents.len() > 4194304u64 { return false }
+    if boundary > 0u64 {
+        for option in contents[0u64..boundary].clone().split(";") {
+            if !option.is_empty() && !image_number(option, 4096u64) { return false }
+        }
+    }
+    let at = boundary + 1u64
+    let column = 0u64
+    let row = 0u64
+    let repeat = 1u64
+    while at < contents.len() {
+        let c = contents.byte(at)
+        at += 1u64
+        if c >= 63u8 && c <= 126u8 {
+            column += repeat
+            repeat = 1u64
+            if column > 4096u64 { return false }
+        } else if c == 36u8 || c == 45u8 {
+            column = 0u64
+            if c == 45u8 { row += 6u64 }
+            if row >= 4096u64 { return false }
+        } else if c == 33u8 || c == 34u8 || c == 35u8 {
+            let start = at
+            while at < contents.len() {
+                let digit = contents.byte(at)
+                if (digit < 48u8 || digit > 57u8) && digit != 59u8 { break }
+                at += 1u64
+            }
+            if at == start { return false }
+            let values = contents[start..at].clone()
+            if c == 33u8 {
+                if !image_number(values, 4096u64) || at >= contents.len()
+                    || contents.byte(at) < 63u8 || contents.byte(at) > 126u8 { return false }
+                repeat = std.num.parse_u64(values) ?? 1u64
+            } else {
+                for value in values.split(";") {
+                    if !image_number(value, 4096u64) { return false }
+                }
+            }
+        } else { return false }
+    }
+    true
+}
+
+/// Extract only complete, validated graphics from a preview row. Kitty
+/// continuations are emitted as a unit so invalid or truncated chunks cannot
+/// leave a pending transfer in the terminal.
+pub fn graphics(input: str) -> Vec<Graphic> {
+    let found = Vec.new<Graphic>()
+    let at = 0u64
+    let pending = ""
+    let origin = 0u64
+    while at + 1u64 < input.len() {
+        let c = input.byte(at)
+        let code = input.byte(at + 1u64)
+        let apc = (c == 27u8 && code == 95u8) || (c == 194u8 && code == 159u8)
+        let dcs = (c == 27u8 && code == 80u8) || (c == 194u8 && code == 144u8)
+        let skipped = (c == 27u8 && (code == 93u8 || code == 88u8 || code == 94u8))
+            || (c == 194u8 && (code == 157u8 || code == 152u8 || code == 158u8))
+        if !apc && !dcs && !skipped {
+            pending = ""
+            at += 1u64
+            continue
+        }
+        let osc = (c == 27u8 && code == 93u8) || (c == 194u8 && code == 157u8)
+        let end = end_control_string(input, at + 2u64, osc)
+        let terminator = end - 2u64
+        if terminator >= at + 2u64 &&
+            ((input.byte(terminator) == 27u8 && input.byte(terminator + 1u64) == 92u8)
+            || (input.byte(terminator) == 194u8 && input.byte(terminator + 1u64) == 156u8)) {
+            let contents = input[at + 2u64..terminator]
+            if apc && contents.starts_with("G") {
+                if kitty_chunk(contents[1u64..contents.len()]) is .Some(valid) {
+                    if valid.head {
+                        origin = at
+                        pending = ""
+                    }
+                    if valid.head || !pending.is_empty() {
+                        pending.push(valid.sequence)
+                        if pending.len() > 4194304u64 { pending = "" }
+                        else if !valid.more {
+                            found.push(Graphic { offset: origin, sequence: pending.clone() })
+                            pending = ""
+                        }
+                    }
+                } else { pending = "" }
+            } else {
+                pending = ""
+                if dcs && sixel_safe(contents) {
+                    found.push(Graphic { offset: at, sequence: "\x1bP${contents}\x1b\\" })
+                }
+            }
+        }
+        at = end
+    }
+    found
+}
+
+test "preview accepts only complete bounded inline graphics" {
+    let kitty = "\x1b_Ga=T,t=d,f=32,s=1,v=1,m=1;AAAA\x1b\\\x1b_Gm=0;AA==\x1b\\"
+    let sixel = "\x1bP0;0;0q\"1;1;1;1#0;2;100;0;0!1~\x1b\\"
+    let parsed = graphics("x${kitty}${sixel}")
+    assert parsed.len() == 2u64
+    assert parsed[0].offset == 1u64
+    assert parsed[0].sequence.contains("q=2,C=1;AAAA")
+    assert parsed[1].sequence == sixel
+    assert graphics("\x1b_Ga=T,t=f;YWJj\x1b\\").is_empty()
+    assert graphics("\x1b_Ga=d,d=A;YWJj\x1b\\").is_empty()
+    assert graphics("\x1b_Ga=T,m=1;YWJj\x1b\\").is_empty()
+    assert graphics("\x1b_Gm=0;YWJj\x1b\\").is_empty()
+    assert graphics("\x1bP0q!99999~\x1b\\").is_empty()
+    assert graphics("\x1bP+q-termmode\x1b\\").is_empty()
+    assert graphics("\x1b]52;c;${kitty}").is_empty()
+    assert graphics("\x1bP\x07${kitty}").is_empty()
+}

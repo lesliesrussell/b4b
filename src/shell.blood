@@ -1,6 +1,14 @@
 namespace b4b.shell
 
 pub fn command(script: str, override: str) -> std.sys.Command needs { std.sys.Env } {
+    if std.os.target() is .Windows && override.is_empty() {
+        let shell = std.sys.Env.var("SHELL") ?? ""
+        if shell.is_empty() {
+            let child = std.sys.command(std.sys.Env.var("COMSPEC") ?? "cmd.exe")
+            child.raw_win_args = .Some("/d /s /c \"${script}\"")
+            return child
+        }
+    }
     let fallback = std.sys.Env.var("SHELL") ?? "sh"
     let shell = if fallback.is_empty() { "sh" } else { fallback.clone() }
     let words: Vec<str> = if override.is_empty() {
@@ -21,124 +29,612 @@ pub fn command(script: str, override: str) -> std.sys.Command needs { std.sys.En
 
 pub fn script(name: str) -> str {
     match name {
-        "bash" => bash(),
-        "zsh" => zsh(),
+        "bash" => with_posix_helpers(bash()),
+        "zsh" => with_posix_helpers(zsh()),
         "fish" => fish(),
         "nushell" => nushell(),
         _ => "",
     }
 }
 
+priv fn with_posix_helpers(body: str) -> str {
+    let helpers = posix_helpers()
+    helpers.push(body)
+    helpers
+}
+
+priv fn posix_helpers() -> str {
+    r#"_b4b_enable_ctrl_t() {
+    if [[ $OSTYPE == darwin* && -t 0 && ${FZF_CTRL_T_COMMAND-unset} != '' ]]; then
+        # Darwin's line discipline otherwise intercepts Ctrl-T as VSTATUS.
+        stty status undef 2>/dev/null || :
+    fi
+}
+
+_b4b_pick() {
+    local extra_defaults=$1
+    shift
+    local -a popup=()
+    if [[ -n ${TMUX-} && ${FZF_TMUX:-0} != 0 ]]; then
+        popup=("--popup=bottom,${FZF_TMUX_HEIGHT:-40%}")
+    fi
+    FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS-} $extra_defaults" command b4b "${popup[@]}" "$@"
+}
+
+_b4b_complete_candidates() {
+    local kind=$1 root=$2
+    case $kind in
+        dir)
+            if typeset -f _fzf_compgen_dir >/dev/null; then
+                _fzf_compgen_dir "$root" | tr '\n' '\000'
+            else
+                find -L "$root" -mindepth 1 -type d -print0 2>/dev/null
+            fi ;;
+        path)
+            if typeset -f _fzf_compgen_path >/dev/null; then
+                _fzf_compgen_path "$root" | tr '\n' '\000'
+            else
+                find -L "$root" -mindepth 1 \( -type f -o -type d \) -print0 2>/dev/null
+            fi ;;
+        host)
+            _b4b_known_hosts | tr '\n' '\000' ;;
+        var|alias)
+            _b4b_shell_names "$kind" | tr '\n' '\000' ;;
+        pid)
+            ps -e -o pid= -o args= | sed -E 's/^[[:blank:]]+//' | tr '\n' '\000' ;;
+    esac
+}
+
+_b4b_known_hosts() {
+    local file
+    for file in "$HOME/.ssh/config" "$HOME/.ssh/known_hosts" /etc/hosts; do
+        [[ -r $file ]] || continue
+        case $file in
+            */config) awk 'tolower($1) == "host" { for(i=2;i<=NF;i++) if($i !~ /[*?!]/) print $i }' "$file" ;;
+            */known_hosts) awk '$1 !~ /^[|@#]/ { n=split($1,a,","); for(i=1;i<=n;i++) if(a[i] !~ /^\[/) print a[i] }' "$file" ;;
+            *) awk '$1 !~ /^#/ { for(i=2;i<=NF && $i !~ /^#/;i++) print $i }' "$file" ;;
+        esac
+    done | sort -u
+}
+
+"#
+}
+
 priv fn bash() -> str {
-    r#"# Source with: source <(b4b --bash)
+    r#"# Load with: source <(b4b --bash)
+_b4b_shell_names() {
+    if [[ $1 == var ]]; then compgen -A variable; else compgen -A alias; fi
+}
 _b4b_file_widget() {
     local file quoted
     while IFS= read -r -d '' file; do
         printf -v quoted '%q ' "$file"
         READLINE_LINE=${READLINE_LINE:0:READLINE_POINT}$quoted${READLINE_LINE:READLINE_POINT}
         READLINE_POINT=$((READLINE_POINT + ${#quoted}))
-    done < <(command b4b --multi --print0)
+    done < <(FZF_DEFAULT_COMMAND="${FZF_CTRL_T_COMMAND-}" _b4b_pick "--walker=file,dir,follow,hidden --multi ${FZF_CTRL_T_OPTS-}" \
+        --print0 --no-print-query --no-expect </dev/tty)
 }
+
+_b4b_history_records() {
+    local line entry= started=0
+    local marker=$'\037' header='^  *[0-9]+[ *][ *]'
+    while IFS= read -r line; do
+        if [[ $line =~ $header ]]; then
+            if (( started )); then printf '%s\0' "$entry"; fi
+            entry=${line#"${BASH_REMATCH[0]}"}
+            case $entry in "$marker"*) entry=${entry#"$marker"} ;; '??'*) entry=${entry:2} ;; esac
+            started=1
+        elif (( started )); then
+            entry+=$'\n'$line
+        fi
+    done < <(HISTTIMEFORMAT=$marker; builtin history)
+    if (( started )); then printf '%s\0' "$entry"; fi
+}
+
 _b4b_history_widget() {
     local picked
-    picked=$(HISTTIMEFORMAT= history | sed -E 's/^[[:blank:]]*[0-9]+[[:blank:]]+//' |
-        command b4b --tac --scheme=history --query="$READLINE_LINE") || return
+    IFS= read -r -d '' picked < <(
+        if [[ -n ${FZF_CTRL_R_COMMAND-} ]]; then
+            "${SHELL:-sh}" -c "$FZF_CTRL_R_COMMAND" | _b4b_pick "${FZF_CTRL_R_OPTS-}" \
+                --scheme=history --query="$READLINE_LINE" +m --print0 --no-print-query --no-expect
+        else
+            _b4b_history_records | _b4b_pick "${FZF_CTRL_R_OPTS-}" \
+                --read0 --tac --scheme=history --query="$READLINE_LINE" +m --print0 --no-print-query --no-expect
+        fi
+    ) || return 0
     READLINE_LINE=$picked
     READLINE_POINT=${#READLINE_LINE}
 }
+
 _b4b_directory_widget() {
     local dir
-    IFS= read -r -d '' dir < <(command b4b --walker=dir,follow,hidden --print0) || return
+    IFS= read -r -d '' dir < <(FZF_DEFAULT_COMMAND="${FZF_ALT_C_COMMAND-}" _b4b_pick "--walker=dir,follow,hidden ${FZF_ALT_C_OPTS-}" \
+        +m --print0 --no-print-query --no-expect </dev/tty) || return 0
     builtin cd -- "$dir"
 }
+
+_b4b_completion_run() {
+    local program=$1
+    shift
+    if declare -F _fzf_comprun >/dev/null; then
+        FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS-} ${FZF_COMPLETION_OPTS-}" _fzf_comprun "$program" "$@"
+    else
+        _b4b_pick "${FZF_COMPLETION_OPTS-}" "$@"
+    fi
+}
+
+_b4b_complete_path() {
+    local program=$1 word=$2 kind=$3 trigger=${FZF_COMPLETION_TRIGGER-'**'}
+    local token root prefix record quoted extra_opts host_user=
+    local -a picked=()
+    [[ -n $trigger && $word == *"$trigger" ]] || return 1
+    token=${word%"$trigger"}
+    case $token in "~") token=$HOME ;; "~/"*) token=$HOME/${token:2} ;; esac
+    if [[ $kind == host || $kind == pid || $kind == var || $kind == alias ]]; then
+        root=.
+        prefix=$token
+        if [[ $kind == host && $token == *@* ]]; then
+            host_user=${token%@*}@
+            prefix=${token##*@}
+        fi
+    else
+        case $token in
+            */*) root=${token%/*}; prefix=${token##*/}; [[ -n $root ]] || root=/ ;;
+            *) root=.; prefix=$token ;;
+        esac
+        if [[ $root != /* && $root != ./* && $root != ../* && $root != . && $root != .. ]]; then
+            root=./$root
+        fi
+        if [[ ! -d $root ]]; then
+            prefix=$token
+            root=.
+        fi
+    fi
+    case $kind in
+        dir) extra_opts=${FZF_COMPLETION_DIR_OPTS-} ;;
+        path) extra_opts=${FZF_COMPLETION_PATH_OPTS-} ;;
+        *) extra_opts= ;;
+    esac
+    local -a selection=(--multi)
+    if [[ $kind == dir || $kind == host ]]; then selection=(+m); fi
+    while IFS= read -r -d '' record; do
+        if [[ $kind == pid ]]; then record=${record%%[[:blank:]]*}; fi
+        if [[ $kind == host ]]; then record=$host_user$record; fi
+        if [[ $kind == path || $kind == dir ]]; then
+            if [[ $token != ./* && $token != ../* && $token != /* ]]; then record=${record#./}; fi
+            if [[ -d $record && $record != */ ]]; then record+=/; fi
+        fi
+        picked+=("$record")
+    done < <(_b4b_complete_candidates "$kind" "$root" |
+        FZF_COMPLETION_OPTS="${FZF_COMPLETION_OPTS-} $extra_opts" _b4b_completion_run "$program" \
+            --query="$prefix" --read0 --print0 --no-print-query --no-expect "${selection[@]}")
+    COMPREPLY=()
+    if (( ${#picked[@]} == 1 )); then
+        COMPREPLY=("${picked[0]}")
+        if [[ $kind == path || $kind == dir ]]; then
+            compopt -o filenames 2>/dev/null || :
+            if [[ ${picked[0]} == */ ]]; then compopt -o nospace 2>/dev/null || :; fi
+        fi
+    elif (( ${#picked[@]} > 1 )); then
+        local combined=
+        for record in "${picked[@]}"; do
+            printf -v quoted '%q ' "$record"
+            combined+=$quoted
+        done
+        COMPREPLY=("$combined")
+        compopt +o filenames -o nospace 2>/dev/null || :
+    fi
+    return 0
+}
+
+_b4b_completion() {
+    local program=$1 word=$2 previous=$3 kind=path fallback_var fallback
+    case ${program##*/} in
+        cd|pushd|rmdir) kind=dir ;;
+        ssh|scp|sftp|telnet) kind=host ;;
+        kill) kind=pid ;;
+    esac
+    fallback_var=_b4b_kind_${program//[^[:alnum:]]/_}
+    kind=${!fallback_var:-$kind}
+    if _b4b_complete_path "$program" "$word" "$kind"; then return 0; fi
+    fallback_var=_b4b_fallback_${program//[^[:alnum:]]/_}
+    fallback=${!fallback_var-}
+    if [[ -n $fallback ]] && declare -F "$fallback" >/dev/null; then
+        "$fallback" "$program" "$word" "$previous"
+    fi
+}
+
+_fzf_setup_completion() {
+    local kind=$1 program spec storage
+    shift
+    case $kind in path|dir|host|pid|var|alias) ;; *) return 2 ;; esac
+    for program; do
+        spec=$(complete -p "$program" 2>/dev/null) || spec=
+        storage=_b4b_kind_${program//[^[:alnum:]]/_}
+        printf -v "$storage" '%s' "$kind"
+        if [[ $spec =~ [[:blank:]]-F[[:blank:]]([^[:blank:]]+) && ${BASH_REMATCH[1]} != _b4b_completion ]]; then
+            storage=_b4b_fallback_${program//[^[:alnum:]]/_}
+            printf -v "$storage" '%s' "${BASH_REMATCH[1]}"
+        fi
+        complete -o bashdefault -o default -F _b4b_completion -- "$program"
+    done
+}
+
+# Compatibility helpers for custom completion functions fed by process substitution.
+_fzf_complete() {
+    local caller=${FUNCNAME[1]} program current trigger=${FZF_COMPLETION_TRIGGER-'**'} result
+    local -a options=()
+    while (( $# )) && [[ $1 != -- ]]; do options+=("$1"); shift; done
+    if [[ ${1-} == -- ]]; then shift; fi
+    program=${1:-${COMP_WORDS[0]}}
+    current=${COMP_WORDS[COMP_CWORD]}
+    [[ -n $trigger && $current == *"$trigger" ]] || return 0
+    COMPREPLY=()
+    local post=${caller}_post
+    while IFS= read -r result; do
+        [[ -n $result ]] && COMPREPLY+=("$result")
+    done < <(if declare -F "$post" >/dev/null; then
+        _b4b_completion_run "$program" "${options[@]}" --query="${current%"$trigger"}" | "$post"
+    else
+        _b4b_completion_run "$program" "${options[@]}" --query="${current%"$trigger"}"
+    fi)
+}
+
 if [[ $- == *i* ]]; then
-    bind -x '"\C-t":_b4b_file_widget'
-    bind -x '"\C-r":_b4b_history_widget'
-    bind -x '"\ec":_b4b_directory_widget'
+    _b4b_enable_ctrl_t
+    for _b4b_map in emacs-standard vi-insert vi-command; do
+        if [[ ! ${FZF_CTRL_T_COMMAND+x} || -n $FZF_CTRL_T_COMMAND ]]; then
+            bind -m "$_b4b_map" -x '"\C-t":_b4b_file_widget'
+        fi
+        if [[ ! ${FZF_CTRL_R_COMMAND+x} || -n $FZF_CTRL_R_COMMAND ]]; then
+            bind -m "$_b4b_map" -x '"\C-r":_b4b_history_widget'
+        fi
+        if [[ ! ${FZF_ALT_C_COMMAND+x} || -n $FZF_ALT_C_COMMAND ]]; then
+            bind -m "$_b4b_map" -x '"\ec":_b4b_directory_widget'
+        fi
+    done
+    unset _b4b_map
+    _fzf_setup_completion path cat diff head tail less more vim nvim emacs cp mv rm touch find grep rg git ln tar unzip
+    _fzf_setup_completion dir cd pushd rmdir
+    _fzf_setup_completion host ssh scp sftp telnet
+    _fzf_setup_completion pid kill
+    _fzf_setup_completion var export unset
+    _fzf_setup_completion alias unalias
 fi
 "#
 }
 
 priv fn zsh() -> str {
-    r#"# Source with: source <(b4b --zsh)
+    r#"# Load with: source <(b4b --zsh)
+_b4b_shell_names() {
+    case $1 in
+        var) zmodload -i zsh/parameter && print -rl -- "${(@k)parameters}" ;;
+        alias) zmodload -i zsh/parameter && print -rl -- "${(@k)aliases}" ;;
+    esac
+}
 _b4b_file_widget() {
+    emulate -L zsh
     local file
     while IFS= read -r -d '' file; do
         LBUFFER+="${(q)file} "
-    done < <(command b4b --multi --print0)
+    done < <(FZF_DEFAULT_COMMAND="${FZF_CTRL_T_COMMAND-}" _b4b_pick "--walker=file,dir,follow,hidden --multi ${FZF_CTRL_T_OPTS-}" \
+        --print0 --no-print-query --no-expect </dev/tty)
     zle reset-prompt
 }
+
 _b4b_history_widget() {
-    local picked
-    picked=$(fc -l -n 1 | command b4b --tac --scheme=history --query="$LBUFFER") || return
-    BUFFER=$picked
-    CURSOR=${#BUFFER}
+    emulate -L zsh
+    local picked id entry
+    local -a records
+    local -A seen
+    if [[ -z ${FZF_CTRL_R_COMMAND-} ]] && zmodload -i zsh/parameter; then
+        # Expand the live history before forking the optional picker pipeline.
+        for id in "${(Onk)history}"; do
+            entry=${history[$id]}
+            if [[ -n $entry && -z ${seen[$entry]-} ]]; then
+                records+=("$entry")
+                seen[$entry]=1
+            fi
+        done
+    fi
+    if IFS= read -r -d '' picked < <(
+        if [[ -n ${FZF_CTRL_R_COMMAND-} ]]; then
+            "${SHELL:-sh}" -c "$FZF_CTRL_R_COMMAND" |
+                _b4b_pick "${FZF_CTRL_R_OPTS-}" --scheme=history --query="$LBUFFER" +m --print0 --no-expect --no-print-query
+        elif (( ${#records[@]} )); then
+            printf '%s\0' "${records[@]}" |
+                _b4b_pick "${FZF_CTRL_R_OPTS-}" --read0 --scheme=history --query="$LBUFFER" +m --print0 --no-expect --no-print-query
+        fi
+    ); then
+        BUFFER=$picked
+        CURSOR=${#BUFFER}
+    fi
     zle reset-prompt
 }
+
 _b4b_directory_widget() {
+    emulate -L zsh
     local dir
-    IFS= read -r -d '' dir < <(command b4b --walker=dir,follow,hidden --print0) || return
-    builtin cd -- "$dir"
+    if IFS= read -r -d '' dir < <(FZF_DEFAULT_COMMAND="${FZF_ALT_C_COMMAND-}" _b4b_pick "--walker=dir,follow,hidden ${FZF_ALT_C_OPTS-}" \
+        +m --print0 --no-expect --no-print-query </dev/tty); then
+        builtin cd -- "$dir"
+    fi
     zle reset-prompt
 }
+
+typeset -gA _b4b_tab_widgets _b4b_completion_kinds
+
+_fzf_setup_completion() {
+    local kind=$1 program
+    shift
+    case $kind in path|dir|host|pid|var|alias) ;; *) return 2 ;; esac
+    for program; do _b4b_completion_kinds[$program]=$kind; done
+}
+
+_b4b_completion_run() {
+    local program=$1
+    shift
+    if typeset -f _fzf_comprun >/dev/null; then
+        FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS-} ${FZF_COMPLETION_OPTS-}" _fzf_comprun "$program" "$@"
+    else
+        _b4b_pick "${FZF_COMPLETION_OPTS-}" "$@"
+    fi
+}
+
+_b4b_completion_widget() {
+    emulate -L zsh
+    local trigger=${FZF_COMPLETION_TRIGGER-'**'} fallback=${_b4b_tab_widgets[${KEYMAP:-emacs}]-expand-or-complete}
+    local -a parsed selected=(--multi)
+    parsed=("${(z)LBUFFER}")
+    local raw=${parsed[-1]-} token program kind root prefix record joined= extra_opts= host_user=
+    token=${(Q)raw}
+    if [[ -z $trigger || $LBUFFER == *[[:space:]] || $token != *"$trigger" || ${#parsed} -lt 2 ]]; then
+        zle "$fallback"
+        return
+    fi
+    program=${(Q)parsed[1]}
+    program=${program:t}
+    kind=${_b4b_completion_kinds[$program]-path}
+    token=${token%"$trigger"}
+    case $token in "~") token=$HOME ;; "~/"*) token=$HOME/${token[3,-1]} ;; esac
+    if [[ $kind == host || $kind == pid || $kind == var || $kind == alias ]]; then
+        root=.
+        prefix=$token
+        if [[ $kind == host && $token == *@* ]]; then
+            host_user=${token%@*}@
+            prefix=${token##*@}
+        fi
+    else
+        case $token in
+            */*) root=${token%/*}; prefix=${token##*/}; [[ -n $root ]] || root=/ ;;
+            *) root=.; prefix=$token ;;
+        esac
+        if [[ $root != /* && $root != ./* && $root != ../* && $root != . && $root != .. ]]; then
+            root=./$root
+        fi
+        if [[ ! -d $root ]]; then
+            root=.
+            prefix=$token
+        fi
+    fi
+    case $kind in
+        dir) extra_opts=${FZF_COMPLETION_DIR_OPTS-}; selected=(+m) ;;
+        path) extra_opts=${FZF_COMPLETION_PATH_OPTS-} ;;
+        host) selected=(+m) ;;
+    esac
+    while IFS= read -r -d '' record; do
+        if [[ $kind == pid ]]; then record=${record%%[[:blank:]]*}; fi
+        if [[ $kind == host ]]; then record=$host_user$record; fi
+        if [[ $kind == path || $kind == dir ]]; then
+            if [[ $token != ./* && $token != ../* && $token != /* ]]; then record=${record#./}; fi
+            if [[ -d $record && $record != */ ]]; then record+=/; fi
+        fi
+        if [[ $kind == dir && $record == */ ]]; then
+            joined+="${(q)record}"
+        else
+            joined+="${(q)record} "
+        fi
+    done < <(_b4b_complete_candidates "$kind" "$root" |
+        FZF_COMPLETION_OPTS="${FZF_COMPLETION_OPTS-} $extra_opts" _b4b_completion_run "$program" \
+            --query="$prefix" --read0 --print0 --no-print-query --no-expect "${selected[@]}")
+    if [[ -n $joined ]]; then
+        LBUFFER=${LBUFFER[1,${#LBUFFER}-${#raw}]}$joined
+    fi
+    zle reset-prompt
+}
+
 if [[ -o interactive ]]; then
+    _b4b_enable_ctrl_t
+    _fzf_setup_completion dir cd pushd rmdir
+    _fzf_setup_completion host ssh scp sftp telnet
+    _fzf_setup_completion pid kill
+    _fzf_setup_completion var export unset
+    _fzf_setup_completion alias unalias
     zle -N _b4b_file_widget
     zle -N _b4b_history_widget
     zle -N _b4b_directory_widget
-    bindkey '^T' _b4b_file_widget
-    bindkey '^R' _b4b_history_widget
-    bindkey '^[c' _b4b_directory_widget
+    zle -N _b4b_completion_widget
+    for _b4b_map in emacs viins vicmd; do
+        if [[ ! ${FZF_CTRL_T_COMMAND+x} || -n $FZF_CTRL_T_COMMAND ]]; then
+            bindkey -M "$_b4b_map" '^T' _b4b_file_widget
+        fi
+        if [[ ! ${FZF_CTRL_R_COMMAND+x} || -n $FZF_CTRL_R_COMMAND ]]; then
+            bindkey -M "$_b4b_map" '^R' _b4b_history_widget
+        fi
+        if [[ ! ${FZF_ALT_C_COMMAND+x} || -n $FZF_ALT_C_COMMAND ]]; then
+            bindkey -M "$_b4b_map" '^[c' _b4b_directory_widget
+        fi
+        _b4b_tab=$(bindkey -M "$_b4b_map" '^I')
+        _b4b_tab=${_b4b_tab##* }
+        if [[ $_b4b_tab != _b4b_completion_widget ]]; then
+            _b4b_tab_widgets[$_b4b_map]=${_b4b_tab:-expand-or-complete}
+            bindkey -M "$_b4b_map" '^I' _b4b_completion_widget
+        fi
+    done
+    unset _b4b_map _b4b_tab
 fi
 "#
 }
 
 priv fn fish() -> str {
-    r#"# Source with: b4b --fish | source
+    r#"# Load with: b4b --fish | source
+function _b4b_pick --argument-names extra_defaults default_command
+    set -l args $argv[3..-1]
+    set -l popup
+    if set -q TMUX; and set -q FZF_TMUX; and test "$FZF_TMUX" != 0
+        set popup --popup=bottom,40%
+    end
+    env "FZF_DEFAULT_COMMAND=$default_command" "FZF_DEFAULT_OPTS=$FZF_DEFAULT_OPTS $extra_defaults" b4b $popup $args
+end
+
 function _b4b_file_widget
-    command b4b --multi --print0 | string split0 | while read -l file
-        commandline -i (string escape -- "$file")' '
-    end
+    _b4b_pick "--walker=file,dir,follow,hidden --multi $FZF_CTRL_T_OPTS" "$FZF_CTRL_T_COMMAND" \
+        --print0 --no-print-query --no-expect </dev/tty |
+        while read -z -l file
+            commandline --insert -- (string escape -- "$file")' '
+        end
     commandline -f repaint
 end
+
 function _b4b_history_widget
-    set -l picked (history --null | command b4b --read0 --print0 --scheme=history | string split0)
+    set -l query (commandline | string collect)
+    set -l picked (
+        if set -q FZF_CTRL_R_COMMAND; and test -n "$FZF_CTRL_R_COMMAND"
+            sh -c "$FZF_CTRL_R_COMMAND" | _b4b_pick "$FZF_CTRL_R_OPTS" "" \
+                --scheme=history "--query=$query" +m --print0 --no-print-query --no-expect
+        else
+            history --null | _b4b_pick "$FZF_CTRL_R_OPTS" "" \
+                --read0 --scheme=history "--query=$query" +m --print0 --no-print-query --no-expect
+        end | string split0
+    )
     if test (count $picked) -eq 1
-        commandline -r -- "$picked"
+        commandline --replace -- "$picked[1]"
     end
     commandline -f repaint
 end
+
 function _b4b_directory_widget
-    set -l picked (command b4b --walker=dir,follow,hidden --print0 | string split0)
+    set -l picked (_b4b_pick "--walker=dir,follow,hidden $FZF_ALT_C_OPTS" "$FZF_ALT_C_COMMAND" \
+        +m --print0 --no-print-query --no-expect </dev/tty | string split0)
     if test (count $picked) -eq 1
-        builtin cd -- "$picked"
+        builtin cd -- "$picked[1]"
     end
     commandline -f repaint
 end
+
+function b4b_key_bindings
+    if isatty stdin; and test (uname) = Darwin
+        if not set -q FZF_CTRL_T_COMMAND; or test -n "$FZF_CTRL_T_COMMAND"
+            stty status undef 2>/dev/null
+        end
+    end
+    for mode in default insert visual
+        if not set -q FZF_CTRL_T_COMMAND; or test -n "$FZF_CTRL_T_COMMAND"
+            bind -M "$mode" \ct _b4b_file_widget
+        end
+        if not set -q FZF_CTRL_R_COMMAND; or test -n "$FZF_CTRL_R_COMMAND"
+            bind -M "$mode" \cr _b4b_history_widget
+        end
+        if not set -q FZF_ALT_C_COMMAND; or test -n "$FZF_ALT_C_COMMAND"
+            bind -M "$mode" \ec _b4b_directory_widget
+        end
+    end
+end
+
 if status is-interactive
-    bind \ct _b4b_file_widget
-    bind \cr _b4b_history_widget
-    bind \ec _b4b_directory_widget
+    b4b_key_bindings
 end
 "#
 }
 
 priv fn nushell() -> str {
-    r#"# Save with: b4b --nushell | save b4b.nu
-# Load with: use b4b.nu *
+    r#"# Save this script in the Nushell autoload directory, or use it as a module.
+def _b4b-nul [] { 0x[00] | decode utf-8 }
+
+def _b4b-results [result: record] {
+    if $result.exit_code != 0 { return [] }
+    $result.stdout | split row (_b4b-nul) | where {|line| $line != '' }
+}
+
+def _b4b-env [overrides: string, command_text: string] {
+    {
+        FZF_DEFAULT_COMMAND: $command_text
+        FZF_DEFAULT_OPTS: (($env.FZF_DEFAULT_OPTS? | default '') + ' ' + $overrides)
+    }
+}
+
 export def b4b-pick [] {
     let input = $in
-    $input | each { into string } | str join (char newline) | ^b4b
+    let zero = _b4b-nul
+    let records = ($input | each { into string } | str join $zero) + $zero
+    $records | ^b4b --read0
+}
+
+export def b4b-insert-file [] {
+    let options = '--walker=file,dir,follow,hidden --multi ' + ($env.FZF_CTRL_T_OPTS? | default '')
+    let config = (_b4b-env $options ($env.FZF_CTRL_T_COMMAND? | default ''))
+    let result = (with-env $config {
+        do { ^sh -c 'exec b4b "$@" </dev/tty' b4b --print0 --no-print-query --no-expect } | complete
+    })
+    let picked = _b4b-results $result
+    if ($picked | is-not-empty) {
+        let words = ($picked | each { to nuon } | str join ' ')
+        commandline edit --insert ($words + ' ')
+    }
 }
 
 export def b4b-history [] {
-    history | get command | reverse | b4b-pick
+    let zero = _b4b-nul
+    let query = commandline
+    let config = (_b4b-env ($env.FZF_CTRL_R_OPTS? | default '') '')
+    let custom = $env.FZF_CTRL_R_COMMAND? | default ''
+    let result = (with-env $config {
+        if ($custom | is-not-empty) {
+            ^sh -c $custom | do { ^b4b --scheme=history --query $query +m --print0 --no-print-query --no-expect } | complete
+        } else {
+            let entries = (history | get command | reverse | uniq | str join $zero) + $zero
+            $entries | do { ^b4b --read0 --scheme=history --query $query +m --print0 --no-print-query --no-expect } | complete
+        }
+    })
+    let picked = _b4b-results $result
+    if ($picked | is-not-empty) {
+        commandline edit --replace $picked.0
+    }
 }
 
 export def --env b4b-cd [] {
-    let dir = (^b4b --walker=dir,follow,hidden | str trim)
-    if ($dir | is-not-empty) {
-        cd $dir
+    let options = '--walker=dir,follow,hidden ' + ($env.FZF_ALT_C_OPTS? | default '')
+    let config = (_b4b-env $options ($env.FZF_ALT_C_COMMAND? | default ''))
+    let result = (with-env $config {
+        do { ^sh -c 'exec b4b "$@" </dev/tty' b4b +m --print0 --no-print-query --no-expect } | complete
+    })
+    let picked = _b4b-results $result
+    if ($picked | is-not-empty) {
+        cd -- $picked.0
     }
+}
+
+export-env {
+    let widgets = [
+        {name: b4b_ctrl_t variable: FZF_CTRL_T_COMMAND modifier: control keycode: char_t command: b4b-insert-file}
+        {name: b4b_ctrl_r variable: FZF_CTRL_R_COMMAND modifier: control keycode: char_r command: b4b-history}
+        {name: b4b_alt_c variable: FZF_ALT_C_COMMAND modifier: alt keycode: char_c command: b4b-cd}
+    ]
+    let enabled = ($widgets | where {|w| ($env | get -o $w.variable | default 'enabled') != '' })
+    if $nu.os-info.name == 'macos' and (is-terminal --stdin) and ($enabled | any {|w| $w.name == 'b4b_ctrl_t' }) {
+        do --ignore-errors { ^stty status undef e> /dev/null }
+    }
+    let additions = ($enabled | each {|w|
+        {
+            name: $w.name
+            modifier: $w.modifier
+            keycode: $w.keycode
+            mode: [emacs vi_insert vi_normal]
+            event: {send: executehostcommand cmd: $w.command}
+        }
+    })
+    let names = $widgets | get name
+    $env.config.keybindings = (($env.config.keybindings? | default []) | where {|binding| $binding.name not-in $names }) ++ $additions
 }
 "#
 }

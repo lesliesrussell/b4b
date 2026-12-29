@@ -98,7 +98,7 @@ priv fn copy_stdout(path: str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } 
 }
 
 priv fn child_script(executable: str, args: Vec<str>, input: str, output: str, status: str,
-    add_border: bool) -> str needs { std.sys.Env } {
+    add_border: bool, suppress_border: bool) -> str needs { std.sys.Env } {
     let script = "umask 077\nexport B4B_POPUP_CHILD=1\n"
     let inherited: Vec<str> = [
         "FZF_DEFAULT_COMMAND", "FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE", "FZF_API_KEY",
@@ -119,6 +119,7 @@ priv fn child_script(executable: str, args: Vec<str>, input: str, output: str, s
     }
     script.push(" --no-popup --no-height")
     if add_border { script.push(" --border") }
+    if suppress_border { script.push(" --no-border") }
     if !input.is_empty() {
         script.push(" < ")
         script.push(quote(input))
@@ -138,12 +139,153 @@ priv fn read_status(path: str) -> Option<i32> needs { std.sys.Fs } {
     .Some(status.to_i32())
 }
 
+@derive(Copy, std.Json)
+priv struct ZellijTab {
+    active: bool = false,
+    viewport_rows: u64 = 0,
+    viewport_columns: u64 = 0,
+    display_area_rows: u64 = 0,
+    display_area_columns: u64 = 0,
+}
+
+priv fn zellij_command(session: str) -> std.sys.Command {
+    let cmd = std.sys.command("zellij")
+    if !session.is_empty() {
+        cmd.args.push("--session")
+        cmd.args.push(session.clone())
+    }
+    cmd
+}
+
+priv fn zellij_viewport(session: str) -> (u64, u64) needs { std.sys.Process, std.os.Libc } {
+    let cmd = zellij_command(session)
+    cmd.args.push("action")
+    cmd.args.push("list-tabs")
+    cmd.args.push("--json")
+    cmd.timeout_ns = 1_000_000_000u64
+    let tabs = try {
+        let result = std.sys.Process.run_status(cmd)?
+        std.json.decode<Vec<ZellijTab>>(result.stdout)?
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => Vec.new<ZellijTab>(),
+    }
+    for tab in tabs {
+        let width = if tab.viewport_columns > 0u64 { tab.viewport_columns } else { tab.display_area_columns }
+        let height = if tab.viewport_rows > 0u64 { tab.viewport_rows } else { tab.display_area_rows }
+        if tab.active && width > 0u64 && height > 0u64 { return (width, height) }
+    }
+    let tty = try { std.os.open("/dev/tty", std.os.O_RDONLY, 0u32)? }
+        catch { std.os.Errno { .. } => return (80u64, 24u64) }
+    let fd = std.os.into_raw(move tty)
+    defer std.os.close_quiet(move std.os.from_raw(fd))
+    let size = std.os.term_winsize(fd) ?? std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 }
+    (std.num.max(1u64, size.cols.to_u64()), std.num.max(1u64, size.rows.to_u64()))
+}
+
+priv fn pane_cells(size: str, extent: u64) -> u64 {
+    if size.ends_with("%") {
+        let percent = std.num.parse_u64(size[0u64..size.len() - 1u64]) ?? 50u64
+        return std.num.max(1u64, extent * std.num.min(percent, 100u64) / 100u64)
+    }
+    std.num.max(1u64, std.num.min(extent, std.num.parse_u64(size) ?? extent))
+}
+
+priv fn zellij_coordinates(layout: Geometry, cols: u64, rows: u64) -> (u64, u64, u64, u64) {
+    let width = pane_cells(layout.width, cols)
+    let height = pane_cells(layout.height, rows)
+    let x = if layout.x == "0" { 0u64 } else if layout.x == "R" { cols - width } else { (cols - width) / 2u64 }
+    let y = if layout.y == "0" { 0u64 } else if layout.y == "#{client_height}" { rows - height } else { (rows - height) / 2u64 }
+    (x, y, width, height)
+}
+
+priv fn zellij_popup(layout: Geometry, cwd: str, runner: str, config: b4b.options.Config) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Process, std.os.Libc } {
+    let session = std.sys.Env.var("ZELLIJ_SESSION_NAME") ?? ""
+    let (cols, rows) = zellij_viewport(session)
+    let (x, y, width, height) = zellij_coordinates(layout, cols, rows)
+    let cmd = zellij_command(session)
+    for arg in ["run", "--floating", "--block-until-exit", "--close-on-exit", "--cwd", cwd.clone(),
+        "--width", "$width", "--height", "$height", "--x", "$x", "--y", "$y"] {
+        cmd.args.push(arg.clone())
+    }
+    if config.border_explicit && !layout.native_border {
+        cmd.args.push("--borderless")
+        cmd.args.push("true")
+    } else if !config.border_label.is_empty() {
+        cmd.args.push("--name")
+        cmd.args.push(config.border_label.clone())
+    }
+    cmd.args.push("--")
+    cmd.args.push("/bin/sh")
+    cmd.args.push(runner.clone())
+    cmd
+}
+
+priv fn tmux_target(mut command: std.sys.Command, pane: str) {
+    if !pane.is_empty() {
+        command.args.push("-t")
+        command.args.push(pane.clone())
+    }
+}
+
+priv fn tmux_has_floating() -> bool needs { std.sys.Process } {
+    let command = std.sys.command("tmux")
+    command.args = ["list-commands", "new-pane"]
+    let result = try { Option<std.sys.Output>.Some(std.sys.Process.run_status(command)?) }
+        catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if result is .Some(response) { return response.stdout.starts_with("new-pane ") }
+    false
+}
+
+priv fn tmux_viewport(pane: str) -> (u64, u64) needs { std.sys.Process } {
+    let command = std.sys.command("tmux")
+    command.args = ["display-message", "-p"]
+    tmux_target(mut command, pane)
+    command.args.push("#{window_width} #{window_height}")
+    let result = try { std.sys.Process.run_status(command)? } catch { std.sys.IoError { .. } => return (80u64, 24u64) }
+    let fields = result.stdout.trim().split(" ")
+    if fields.len() != 2 { return (80u64, 24u64) }
+    let cols = std.num.parse_u64(fields[0]) ?? 80u64
+    let rows = std.num.parse_u64(fields[1]) ?? 24u64
+    (std.num.max(1u64, cols), std.num.max(1u64, rows))
+}
+
+priv fn tmux_native_popup(layout: Geometry, cwd: str, runner: str, pane: str) -> std.sys.Command needs { std.sys.Process } {
+    let (cols, rows) = tmux_viewport(pane)
+    let (x, y, width, height) = zellij_coordinates(layout, cols, rows)
+    let command = std.sys.command("tmux")
+    command.args = ["new-pane", "-P", "-F", "#{pane_id}", "-c", cwd.clone(), "-x", "$width", "-y", "$height",
+        "-X", "$x", "-Y", "$y"]
+    tmux_target(mut command, pane)
+    command.args.push("/bin/sh")
+    command.args.push(runner.clone())
+    command
+}
+
+priv fn tmux_pane_exists(pane: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("tmux")
+    command.args = ["display-message", "-p", "-t", pane.clone(), "#{pane_id}"]
+    let result = try { std.sys.Process.run_status(command)? } catch { std.sys.IoError { .. } => return false }
+    result.stdout.trim() == pane
+}
+
+priv fn tmux_set_popup_label(pane: str, label: str) -> bool needs { std.sys.Process } {
+    if label.is_empty() { return true }
+    let command = std.sys.command("tmux")
+    command.args = ["set-option", "-p", "-t", pane.clone(), "@fzf-border-label", label.clone(), ";",
+        "set-option", "-p", "-t", pane.clone(), "pane-border-format", "#{@fzf-border-label}"]
+    let result = try { std.sys.Process.run_status(command)? } catch { std.sys.IoError { .. } => return false }
+    result.status is .Code { code: 0 }
+}
+
 /// Returns None when the caller should run in its existing terminal.
 pub fn run(args: Vec<str>, config: b4b.options.Config) -> Option<i32>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError } {
+    let tmux_backend = !(std.sys.Env.var("TMUX") ?? "").is_empty()
+    let zellij_backend = !tmux_backend && !(std.sys.Env.var("ZELLIJ") ?? "").is_empty()
     if config.popup.is_empty() || config.filter.is_some() ||
-        (std.sys.Env.var("TMUX") ?? "").is_empty() ||
+        (!tmux_backend && !zellij_backend) ||
         (std.sys.Env.var("B4B_POPUP_CHILD") ?? "") == "1" {
         return .None
     }
@@ -158,23 +300,39 @@ pub fn run(args: Vec<str>, config: b4b.options.Config) -> Option<i32>
     let status = scratch.join("status")?
     let runner = scratch.join("run")?
     if !input.is_empty() { save_stdin(input)? }
-    let add_border = !layout.native_border && !config.border_explicit && config.style != "full"
-    std.sys.write_text(runner, child_script(executable, args, input, output, status, add_border))?
+    let native = tmux_backend && (layout.native_border || !config.border_explicit || config.border == "none" || config.border == "line")
+        && tmux_has_floating()
+    let pane = std.sys.Env.var("TMUX_PANE") ?? ""
+    let add_border = tmux_backend && !native && !layout.native_border && !config.border_explicit && config.style != "full"
+    let suppress_border = native || (zellij_backend && layout.native_border)
+    std.sys.write_text(runner, child_script(executable, args, input, output, status, add_border, suppress_border))?
 
-    let tmux = std.sys.command("tmux")
-    tmux.args = ["display-popup", "-E", "-d", cwd, "-w", layout.width.clone(), "-h", layout.height.clone(),
-        "-x", layout.x.clone(), "-y", layout.y.clone()]
-    if !layout.native_border { tmux.args.push("-B") }
-    if std.sys.Env.var("TMUX_PANE") is .Some(pane) {
-        if !pane.is_empty() {
-            tmux.args.push("-t")
-            tmux.args.push(pane.clone())
+    let command = if zellij_backend { zellij_popup(layout, cwd, runner, config) }
+        else if native { tmux_native_popup(layout, cwd, runner, pane) } else {
+        let tmux = std.sys.command("tmux")
+        tmux.args = ["display-popup", "-E", "-d", cwd, "-w", layout.width.clone(), "-h", layout.height.clone(),
+            "-x", layout.x.clone(), "-y", layout.y.clone()]
+        if !layout.native_border { tmux.args.push("-B") }
+        tmux_target(mut tmux, pane)
+        if layout.native_border && !config.border_label.is_empty() {
+            tmux.args.push("-T")
+            tmux.args.push(config.border_label.clone())
+        }
+        tmux.args.push("/bin/sh")
+        tmux.args.push(runner.clone())
+
+        tmux
+    }
+    let result = std.sys.run_bytes(command, 65536)?
+    if native {
+        let id = std.text.from_utf8_lossy(result.stdout).trim()
+        if id.starts_with("%") && (std.num.parse_u64(id[1u64..id.len()]) ?? std.u64.MAX) != std.u64.MAX {
+            let _ = tmux_set_popup_label(id, config.border_label)
+            while read_status(status).is_none() && tmux_pane_exists(id) {
+                std.sys.Clock.sleep(std.time.millis(30i64))
+            }
         }
     }
-    tmux.args.push("/bin/sh")
-    tmux.args.push(runner.clone())
-
-    let result = std.sys.run_bytes(tmux, 65536)?
     if read_status(status) is .Some(code) {
         copy_stdout(output)?
         return .Some(code)

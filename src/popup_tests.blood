@@ -42,3 +42,15 @@ test "tmux alias with attached operand and disabling override" {
 test "shell quoting keeps apostrophes and metacharacters literal" {
     assert quote("a'b\n$$;") == "'a'\\''b\n$$;'"
 }
+
+test "zellij popup resolves centered and edge coordinates in its viewport" {
+    let .Some(center) = geometry("center,60%,40%") else { assert false; return }
+    let (x, y, width, height) = zellij_coordinates(center, 100u64, 30u64)
+    assert x == 20u64 && y == 9u64 && width == 60u64 && height == 12u64
+    let .Some(right) = geometry("right,32,70%") else { assert false; return }
+    let (x, y, width, height) = zellij_coordinates(right, 100u64, 30u64)
+    assert x == 68u64 && y == 4u64 && width == 32u64 && height == 21u64
+    let .Some(bottom) = geometry("bottom,20%") else { assert false; return }
+    let (x, y, width, height) = zellij_coordinates(bottom, 100u64, 30u64)
+    assert x == 0u64 && y == 24u64 && width == 100u64 && height == 6u64
+}

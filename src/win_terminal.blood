@@ -1,0 +1,403 @@
+namespace b4b.win_terminal
+
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffffu64
+const WAIT_FAILED: u32 = 0xffff_ffffu32
+const WAIT_OBJECT: u32 = 0u32
+
+// INPUT_RECORD has a two-byte event tag, two bytes of padding, and a
+// sixteen-byte union. The four payload words preserve its native alignment.
+@repr(C)
+@derive(Copy)
+struct InputRecord {
+    tag: u16 = 0,
+    padding: u16 = 0,
+    first: u32 = 0,
+    second: u32 = 0,
+    third: u32 = 0,
+    fourth: u32 = 0,
+}
+
+@target(os: "windows")
+pub extern service WinConsole {
+    fn open(@ptr name: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn get_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    fn set_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode"
+    fn input_cp() -> u32 = "GetConsoleCP"
+    fn output_cp() -> u32 = "GetConsoleOutputCP"
+    fn screen_info(handle: u64, mut info: std.sys.WinConsoleScreenBufferInfo) -> i32 = "GetConsoleScreenBufferInfo"
+    fn wait(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject"
+    fn std_handle(kind: i32) -> Option<std.ffi.Ptr<u8>> = "GetStdHandle"
+    fn file_type(handle: u64) -> u32 = "GetFileType"
+    fn peek_pipe(handle: u64, buffer: Option<std.ffi.Ptr<u8>>, size: u32, read: Option<std.ffi.Ptr<u8>>, mut available: u32, left: Option<std.ffi.Ptr<u8>>) -> i32 = "PeekNamedPipe"
+    fn read_event(handle: u64, mut event: InputRecord, count: u32, mut read: u32) -> i32 = "ReadConsoleInputW"
+}
+
+pub struct Console {
+    priv input: u64,
+    priv output: u64,
+    priv input_mode: u32,
+    priv output_mode: u32,
+    priv rows: u16 = 0,
+    priv cols: u16 = 0,
+    priv viewport_top: i32 = 0,
+    priv viewport_left: i32 = 0,
+    priv buttons: u32 = 0,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0,
+    priv high_surrogate: u32 = 0,
+}
+
+fn screen(console: Console) -> Option<std.sys.WinConsoleScreenBufferInfo> needs { WinConsole } {
+    let info = std.sys.WinConsoleScreenBufferInfo {
+        size_x: 0, size_y: 0, cur_x: 0, cur_y: 0, attrs: 0,
+        win_left: 0, win_top: 0, win_right: 0, win_bottom: 0, max_x: 0, max_y: 0,
+    }
+    if WinConsole.screen_info(console.output, mut info) == 0 { return .None }
+    .Some(info)
+}
+
+fn screen_size(info: std.sys.WinConsoleScreenBufferInfo) -> std.sys.Winsize {
+    let rows = std.num.max(1, info.win_bottom.to_i32() - info.win_top.to_i32() + 1)
+    let cols = std.num.max(1, info.win_right.to_i32() - info.win_left.to_i32() + 1)
+    std.sys.Winsize { rows: rows.to_u16(), cols: cols.to_u16(), x_pixels: 0, y_pixels: 0 }
+}
+
+fn open_native() -> Option<Console> needs { WinConsole } {
+    let input_name = [67u16, 79u16, 78u16, 73u16, 78u16, 36u16, 0u16]
+    let output_name = [67u16, 79u16, 78u16, 79u16, 85u16, 84u16, 36u16, 0u16]
+    let access = 0xc000_0000u32 // GENERIC_READ | GENERIC_WRITE
+    let input = WinConsole.open(input_name, access, 3u32, .None, 3u32, 0u32, 0u64)
+    if input == INVALID_HANDLE { return .None }
+    let output = WinConsole.open(output_name, access, 3u32, .None, 3u32, 0u32, 0u64)
+    if output == INVALID_HANDLE {
+        let _ = WinConsole.close(input)
+        return .None
+    }
+    let input_mode = 0u32
+    let output_mode = 0u32
+    if WinConsole.get_mode(input, mut input_mode) == 0 || WinConsole.get_mode(output, mut output_mode) == 0 {
+        let _ = WinConsole.close(input)
+        let _ = WinConsole.close(output)
+        return .None
+    }
+    .Some(Console { input, output, input_mode, output_mode })
+}
+
+pub fn open() -> Option<Console> needs { WinConsole } {
+    if std.os.target() is .Windows {
+        return open_native()
+    }
+    .None
+}
+
+pub fn size(console: Console) -> std.sys.Winsize needs { WinConsole } {
+    if std.os.target() is .Windows {
+        if screen(console) is .Some(info) { return screen_size(info) }
+    }
+    std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+}
+
+pub fn write(console: Console, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        return try { std.sys.win_write_handle(console.output, bytes)?; true }
+            catch { std.os.Errno { .. } => false }
+    }
+    false
+}
+
+fn restore_modes(console: Console) needs { WinConsole } {
+    let _ = WinConsole.set_mode(console.input, console.input_mode)
+    let _ = WinConsole.set_mode(console.output, console.output_mode)
+}
+
+fn enter_native(console: Console, setup: str, cleanup: str) -> bool needs { std.os.Libc, WinConsole } {
+    let input_cp = WinConsole.input_cp()
+    let output_cp = WinConsole.output_cp()
+    if std.os.term_win_exit_arm(console.input, console.output, console.input_mode, console.output_mode, input_cp, output_cp) != 0i32 {
+        return false
+    }
+    // Preserve unrelated flags, disable console line editing and Quick Edit,
+    // and request window/mouse events independently of redirected stdio.
+    let input_flags = (console.input_mode & ~0x247u32) | 0x98u32
+    let output_flags = console.output_mode | 7u32
+    if WinConsole.set_mode(console.input, input_flags) == 0 || WinConsole.set_mode(console.output, output_flags) == 0 {
+        if std.os.term_win_exit_disarm() == 1i32 { restore_modes(console) }
+        return false
+    }
+    // Finish the raw-mode transaction before starting the inverse-sequence
+    // transaction. Publishing undo requires an already-armed console.
+    if std.os.term_win_exit_end_op() == 0i32 && std.os.term_win_exit_set_undo(cleanup) == 0i32 {
+        let written = write(console, setup)
+        let finished = std.os.term_win_exit_end_op() == 0i32
+        if written && finished { return true }
+    }
+    if std.os.term_win_exit_disarm() == 1i32 {
+        let _ = std.os.term_win_exit_write_bounded(console.output, cleanup, 200u32)
+        restore_modes(console)
+    }
+    false
+}
+
+pub fn enter(console: Console, setup: str, cleanup: str) -> bool needs { std.os.Libc, WinConsole } {
+    if std.os.target() is .Windows {
+        return enter_native(console, setup, cleanup)
+    }
+    false
+}
+
+pub fn leave(console: Console, cleanup: str, inline_clear: str) needs { std.os.Libc, WinConsole } {
+    if std.os.target() is .Windows {
+        if std.os.term_win_exit_disarm() == 1i32 {
+            let _ = std.os.term_win_exit_write_bounded(console.output, inline_clear, 200u32)
+            let _ = std.os.term_win_exit_write_bounded(console.output, cleanup, 200u32)
+            restore_modes(console)
+        }
+    }
+}
+
+pub fn close(move console: Console) needs { std.os.Libc, WinConsole } {
+    if std.os.target() is .Windows {
+        if std.os.term_win_exit_disarm() == 1i32 { restore_modes(console) }
+        let _ = WinConsole.close(console.input)
+        let _ = WinConsole.close(console.output)
+    }
+}
+
+fn direction(vk: u32) -> str {
+    match vk {
+        0x23u32 => "F",
+        0x24u32 => "H",
+        0x25u32 => "D",
+        0x26u32 => "A",
+        0x27u32 => "C",
+        0x28u32 => "B",
+        _ => "",
+    }
+}
+
+fn named_key(vk: u32, modifiers: u32) -> str {
+    let arrow = direction(vk)
+    if !arrow.is_empty() {
+        if modifiers == 0u32 { return "\x1b[$arrow" }
+        return "\x1b[1;${modifiers + 1u32}$arrow"
+    }
+    let navigation = match vk {
+        0x21u32 => "5", 0x22u32 => "6", 0x2du32 => "2", 0x2eu32 => "3", _ => "",
+    }
+    if !navigation.is_empty() {
+        if modifiers == 0u32 { return "\x1b[${navigation}~" }
+        return "\x1b[$navigation;${modifiers + 1u32}~"
+    }
+    match vk {
+        0x08u32 if modifiers != 0u32 => "\x1b[127;${modifiers + 1u32}u",
+        0x09u32 if (modifiers & 1u32) != 0u32 => "\x1b[Z",
+        0x70u32 => "\x1bOP",
+        0x71u32 => "\x1bOQ",
+        0x72u32 => "\x1bOR",
+        0x73u32 => "\x1bOS",
+        0x74u32 => "\x1b[15~",
+        0x75u32 => "\x1b[17~",
+        0x76u32 => "\x1b[18~",
+        0x77u32 => "\x1b[19~",
+        0x78u32 => "\x1b[20~",
+        0x79u32 => "\x1b[21~",
+        0x7au32 => "\x1b[23~",
+        0x7bu32 => "\x1b[24~",
+        _ => "",
+    }
+}
+
+fn normal_char(vk: u32, unit: u32, ctrl: bool) -> Option<u32> {
+    if vk == 8u32 { return .Some(127u32) }
+    if ctrl {
+        if vk >= 65u32 && vk <= 90u32 { return .Some(vk - 64u32) }
+        if vk == 32u32 || (vk == 50u32 && unit == 0u32) { return .Some(0u32) }
+        if (vk == 0xbfu32 || vk == 0xbdu32) && unit == 0u32 { return .Some(31u32) }
+    }
+    if unit != 0u32 { return .Some(unit) }
+    match vk {
+        9u32 | 13u32 | 27u32 => .Some(vk),
+        _ => .None,
+    }
+}
+
+fn push_scalar(mut console: Console, unit: u32, meta: bool, repeats: u32) {
+    let scalar = unit
+    if unit >= 0xd800u32 && unit <= 0xdbffu32 {
+        console.high_surrogate = unit
+        return
+    }
+    if unit >= 0xdc00u32 && unit <= 0xdfffu32 {
+        scalar = if console.high_surrogate == 0u32 { 0xfffdu32 } else {
+            0x10000u32 + ((console.high_surrogate - 0xd800u32) << 10u32) + (unit - 0xdc00u32)
+        }
+    } else if console.high_surrogate != 0u32 {
+        console.pending.push_str("�")
+    }
+    console.high_surrogate = 0u32
+    let text = ""
+    std.text.push_char(mut text, std.text.Char(scalar))
+    for _ in 0u32..repeats {
+        if meta { console.pending.push_byte(27u8) }
+        console.pending.push_str(text)
+    }
+}
+
+fn feed_key(mut console: Console, event: InputRecord) {
+    if event.first == 0u32 { return }
+    let vk = event.second >> 16u32
+    let repeats = std.num.max(1u32, event.second & 0xffffu32)
+    let unit = event.third >> 16u32
+    let state = event.fourth
+    let shift = (state & 0x10u32) != 0u32
+    // AltGr is reported as right Alt plus left Ctrl.
+    let alt_gr = (state & 0x09u32) == 0x09u32
+    let alt = !alt_gr && (state & 3u32) != 0u32
+    let ctrl = !alt_gr && (state & 12u32) != 0u32
+    let modifiers = (if shift { 1u32 } else { 0u32 }) + (if alt { 2u32 } else { 0u32 }) + (if ctrl { 4u32 } else { 0u32 })
+    let sequence = named_key(vk, modifiers)
+    if !sequence.is_empty() {
+        for _ in 0u32..repeats { console.pending.push_str(sequence) }
+    } else if normal_char(vk, unit, ctrl) is .Some(scalar) {
+        push_scalar(mut console, scalar, alt, repeats)
+    }
+}
+
+fn coordinate(bits: u32) -> i32 {
+    let short = bits & 0xffffu32
+    if short >= 0x8000u32 { short.to_i32() - 65536i32 } else { short.to_i32() }
+}
+
+fn feed_mouse(mut console: Console, event: InputRecord) {
+    let flags = event.fourth
+    let pressed = event.second & 0xffffu32
+    let new_buttons = pressed & ~console.buttons
+    console.buttons = pressed
+    let button = if flags == 4u32 {
+        if (event.second & 0x8000_0000u32) == 0u32 { 64i32 } else { 65i32 }
+    } else if flags == 0u32 || flags == 2u32 {
+        if (new_buttons & 1u32) != 0u32 { 0i32 } else if (new_buttons & 2u32) != 0u32 { 2i32 } else { -1i32 }
+    } else { -1i32 }
+    if button < 0i32 { return }
+    let col = coordinate(event.first) - console.viewport_left + 1i32
+    let row = coordinate(event.first >> 16u32) - console.viewport_top + 1i32
+    if col > 0i32 && row > 0i32 {
+        let encoded = button + if (event.third & 0x10u32) != 0u32 { 4i32 } else { 0i32 }
+        console.pending.push_str("\x1b[<$encoded;$col;${row}M")
+    }
+}
+
+fn consume_record(mut console: Console) -> bool needs { WinConsole } {
+    let event = InputRecord {}
+    let read = 0u32
+    if WinConsole.read_event(console.input, mut event, 1u32, mut read) == 0 || read != 1u32 { return false }
+    match event.tag {
+        1u16 => feed_key(mut console, event),
+        2u16 => feed_mouse(mut console, event),
+        _ => (),
+    }
+    true
+}
+
+fn wait_native(mut console: Console, timeout_ms: u32) -> i32 needs { WinConsole } {
+    let resize = 0i32
+    if screen(console) is .Some(info) {
+        let dimensions = screen_size(info)
+        if dimensions.rows != console.rows || dimensions.cols != console.cols {
+            resize = 2i32
+            console.rows = dimensions.rows
+            console.cols = dimensions.cols
+        }
+        console.viewport_top = info.win_top.to_i32()
+        console.viewport_left = info.win_left.to_i32()
+    }
+    if console.at < console.pending.len() { return resize | 1i32 }
+    console.pending.clear()
+    console.at = 0u64
+    let result = WinConsole.wait(console.input, if resize != 0i32 { 0u32 } else { timeout_ms })
+    if result == WAIT_FAILED { return -1i32 }
+    if result != WAIT_OBJECT { return resize }
+    // Focus and resize notifications may precede the next actual input byte.
+    // Apply a bound so a noisy queue cannot starve frame updates.
+    for attempt in 0u32..64u32 {
+        if attempt != 0u32 && WinConsole.wait(console.input, 0u32) != WAIT_OBJECT { break }
+        if !consume_record(mut console) { return -1i32 }
+        if !console.pending.is_empty() { return resize | 1i32 }
+    }
+    resize
+}
+
+pub fn wait(mut console: Console, ns: i64) -> i32 needs { WinConsole } {
+    if std.os.target() is .Windows {
+        let timeout_ms = if ns < 0i64 { 40u32 } else { std.num.min(40u64, (ns.to_u64() + 999_999u64) / 1_000_000u64).to_u32() }
+        return wait_native(mut console, timeout_ms)
+    }
+    -1i32
+}
+
+pub fn read_byte(mut console: Console, timeout_ms: i32) -> Option<u8> needs { WinConsole } {
+    if std.os.target() is .Windows {
+        if console.at == console.pending.len() {
+            let ready = wait_native(mut console, std.num.max(0, timeout_ms).to_u32())
+            if ready < 0i32 || (ready & 1i32) == 0i32 { return .None }
+        }
+        let byte = console.pending.view_of()[console.at]
+        console.at += 1u64
+        return .Some(byte)
+    }
+    .None
+}
+
+// Pipes can be temporarily empty without reaching EOF. Inspect Windows stdin
+// before letting the terminal event loop perform a blocking descriptor read.
+pub fn stdin_ready() -> i32 needs { WinConsole } {
+    if std.os.target() is .Windows {
+        let .Some(raw) = WinConsole.std_handle(-10i32) else { return -1i32 }
+        let handle = raw.raw()
+        if handle == 0u64 || handle == INVALID_HANDLE { return -1i32 }
+        if WinConsole.file_type(handle) != 3u32 { return 1i32 }
+        let available = 0u32
+        if WinConsole.peek_pipe(handle, .None, 0u32, .None, mut available, .None) == 0i32 {
+            return -1i32
+        }
+        if available == 0u32 { return 0i32 }
+        return 1i32
+    }
+    -1i32
+}
+
+test "Windows console translates special keys, control keys, and UTF-16 pairs" {
+    let console = Console { input: 0, output: 0, input_mode: 0, output_mode: 0 }
+    feed_key(mut console, InputRecord { first: 1, second: (0x25u32 << 16u32) | 1u32, fourth: 8u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (67u32 << 16u32) | 1u32, fourth: 8u32 })
+    feed_key(mut console, InputRecord { first: 1, second: 1u32, third: 0xd83du32 << 16u32 })
+    feed_key(mut console, InputRecord { first: 1, second: 1u32, third: 0xde00u32 << 16u32 })
+    assert (console.pending.to_str() ?? "") == "\x1b[1;5D\x03😀"
+}
+
+test "Windows console preserves navigation modifiers and distinguishes physical backspace" {
+    let console = Console { input: 0, output: 0, input_mode: 0, output_mode: 0 }
+    feed_key(mut console, InputRecord { first: 1, second: (0x21u32 << 16u32) | 1u32, fourth: 0x10u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x22u32 << 16u32) | 1u32, fourth: 2u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x2du32 << 16u32) | 1u32, fourth: 8u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x2eu32 << 16u32) | 1u32, fourth: 0x1au32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x08u32 << 16u32) | 1u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x08u32 << 16u32) | 1u32, fourth: 8u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x08u32 << 16u32) | 1u32, fourth: 2u32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x08u32 << 16u32) | 1u32, fourth: 0xau32 })
+    feed_key(mut console, InputRecord { first: 1, second: (0x48u32 << 16u32) | 1u32, fourth: 8u32 })
+    assert (console.pending.to_str() ?? "") == "\x1b[5;2~\x1b[6;3~\x1b[2;5~\x1b[3;8~\x7f\x1b[127;5u\x1b[127;3u\x1b[127;7u\x08"
+}
+
+test "Windows console reports viewport-relative mouse presses and wheel motion" {
+    let console = Console { input: 0, output: 0, input_mode: 0, output_mode: 0, viewport_left: 4, viewport_top: 8 }
+    let location = (10u32 << 16u32) | 7u32
+    feed_mouse(mut console, InputRecord { first: location, second: 1u32 })
+    feed_mouse(mut console, InputRecord { first: location, second: 1u32, fourth: 1u32 })
+    feed_mouse(mut console, InputRecord { first: location, second: 0u32 })
+    feed_mouse(mut console, InputRecord { first: location, second: 0xff88_0000u32, fourth: 4u32 })
+    feed_mouse(mut console, InputRecord { first: location, second: 1u32, third: 0x10u32 })
+    feed_mouse(mut console, InputRecord { first: location, second: 0x0078_0000u32, third: 0x10u32, fourth: 4u32 })
+    assert (console.pending.to_str() ?? "") == "\x1b[<0;4;3M\x1b[<65;4;3M\x1b[<4;4;3M\x1b[<68;4;3M"
+}

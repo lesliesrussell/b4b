@@ -29,9 +29,12 @@ pub struct Config {
     pub nth: str = "",
     pub with_nth: str = "",
     pub accept_nth: str = "",
+    pub id_nth: str = "",
     pub delimiter: str = "",
     pub tiebreak: str = "",
     pub algorithm: i32 = 0,
+    pub threads: u64 = 0,
+    pub benchmark_ns: u64 = 0,
     pub tail: u64 = 0,
     pub source_offset: u64 = 0,
     pub literal: bool = false,
@@ -47,6 +50,34 @@ pub struct Config {
     pub height: str = "",
     pub min_height: str = "10+",
     pub border: str = "none",
+    pub list_border: str = "",
+    pub input_border: str = "",
+    pub preview_border: str = "",
+    pub header_border: str = "",
+    pub footer_border: str = "",
+    pub header_lines_border: str = "",
+    pub list_label: str = "",
+    pub list_label_column: i64 = 0,
+    pub list_label_bottom: bool = false,
+    pub input_label: str = "",
+    pub input_label_column: i64 = 0,
+    pub input_label_bottom: bool = false,
+    pub preview_label: str = "",
+    pub preview_label_column: i64 = 0,
+    pub preview_label_bottom: bool = false,
+    pub header_label: str = "",
+    pub header_label_column: i64 = 0,
+    pub header_label_bottom: bool = false,
+    pub footer_label: str = "",
+    pub footer_label_column: i64 = 0,
+    pub footer_label_bottom: bool = false,
+    pub preview_wrap_sign: str = "↳ ",
+    pub freeze_left: u64 = 0,
+    pub freeze_right: u64 = 0,
+    pub marker_multi_line: str = "╻┃╹",
+    pub gutter: str = "",
+    pub gutter_raw: str = "",
+    pub jump_labels: str = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM1234567890",
     pub border_explicit: bool = false,
     pub popup: str = "",
     pub style: str = "default",
@@ -62,7 +93,9 @@ pub struct Config {
     pub scrollbar: str = "│",
     pub no_scrollbar: bool = false,
     pub info: str = "default",
+    pub info_command: str = "",
     pub no_input: bool = false,
+    pub tty_default: str = "/dev/tty",
     pub pointer: str = ">",
     pub marker: str = ">",
     pub preview: str = "",
@@ -71,6 +104,7 @@ pub struct Config {
     pub history_size: u64 = 1000,
     pub with_shell: str = "",
     pub listen: str = "",
+    pub listen_unsafe: bool = false,
     pub walker: str = "file,follow,hidden",
     pub walker_roots: Vec<str> = [],
     pub walker_skip: str = ".git,node_modules",
@@ -78,10 +112,14 @@ pub struct Config {
     pub no_mouse: bool = false,
     pub no_color: bool = false,
     pub no_bold: bool = false,
+    pub ambidouble: bool = false,
     pub no_unicode: bool = false,
     pub margin: str = "",
     pub padding: str = "",
     pub wrap: str = "",
+    pub wrap_sign: str = "↳ ",
+    pub multi_line: bool = true,
+    pub tabstop: u64 = 8,
     pub separator: str = "",
     pub ghost: str = "",
     pub no_separator: bool = false,
@@ -175,7 +213,16 @@ pub fn parse_options(default_file: str, defaults: str, args: Vec<str>) -> Result
     if apply_args(mut config, args) is .Some(message) {
         return .Err(message.clone())
     }
+    if config.height.starts_with("~") {
+        if vertical_percent(config.margin) { return .Err("adaptive height is not compatible with top/bottom percent margin") }
+        if vertical_percent(config.padding) { return .Err("adaptive height is not compatible with top/bottom percent padding") }
+    }
     .Ok(move config)
+}
+
+priv fn vertical_percent(spec: str) -> bool {
+    let sides = spec.split(",")
+    sides[0].ends_with("%") || (sides.len() >= 3u64 && sides[2].ends_with("%"))
 }
 
 pub fn parse_args(args: Vec<str>) -> Result<Config, str> {
@@ -233,6 +280,7 @@ priv fn value_mode(name: str) -> u8 {
     match name {
         "--query" | "--filter" | "--scheme" | "--nth" | "--with-nth" | "--accept-nth" |
         "--delimiter" | "--tiebreak" | "--algo" | "--tail" | "--style" | "--color" |
+        "--threads" | "--bench" |
         "--height" | "--min-height" | "--layout" | "--margin" | "--padding" |
         "--border-label" | "--border-label-pos" | "--id-nth" | "--wrap-sign" |
         "--freeze-left" | "--freeze-right" | "--scroll-off" | "--hscroll-off" |
@@ -244,7 +292,7 @@ priv fn value_mode(name: str) -> u8 {
         "--preview-wrap-sign" | "--header" | "--header-lines" | "--header-label" |
         "--header-label-pos" | "--footer" | "--footer-label" | "--footer-label-pos" |
         "--expect" | "--bind" | "--with-shell" | "--walker-root" | "--walker" |
-        "--walker-skip" | "--history" | "--history-size" => 1,
+        "--walker-skip" | "--history" | "--history-size" | "--tty-default" => 1,
         "--sort" | "--multi" | "--gap" => 2,
         "--border" | "--list-border" | "--input-border" | "--preview-border" |
         "--header-border" | "--header-lines-border" | "--footer-border" |
@@ -321,12 +369,102 @@ priv fn optional_word(name: str, value: str) -> bool {
         value == "none" || value == "inline"
 }
 
+priv fn invalid_preview_window(spec: str, has_alternate: bool) -> Option<str> {
+    let start = 0u64
+    let alternate = has_alternate
+    while start < spec.len() {
+        if spec.byte(start) == 60u8 {
+            let open = spec.find_from("(", start + 1u64) ?? spec.len()
+            let close = spec.find_from(")", std.num.min(spec.len(), open + 1u64)) ?? spec.len()
+            if alternate || close == spec.len() || number(spec[start + 1u64..open]).is_none() {
+                return .Some(spec[start..spec.len()].clone())
+            }
+            if invalid_preview_window(spec[open + 1u64..close].clone(), true) is .Some(invalid) {
+                return .Some(invalid.clone())
+            }
+            alternate = true
+            start = close + 1u64
+            continue
+        }
+        let end = start
+        while end < spec.len() && spec.byte(end) != 44u8 && spec.byte(end) != 58u8 { end += 1u64 }
+        let value = spec[start..end]
+        start = end + 1u64
+        if value.is_empty() { continue }
+        match value {
+            "up" | "down" | "left" | "right" | "next" | "default" | "border" | "noborder" |
+            "wrap" | "wrap-word" | "nowrap" | "follow" | "nofollow" | "cycle" | "nocycle" |
+            "info" | "noinfo" | "hidden" | "nohidden" => continue,
+            _ => (),
+        }
+        if value.starts_with("border-") {
+            let border = value[7u64..value.len()]
+            if border != "inline" && optional_word("--border", border) { continue }
+        } else if value.starts_with("+") {
+            continue
+        } else {
+            let raw = if value.starts_with("~") { value[1u64..value.len()].clone() }
+                else if value.ends_with("%") { value[0u64..value.len() - 1u64].clone() }
+                else { value.clone() }
+            if number(raw).is_some() { continue }
+        }
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn duration_digit(byte: u8) -> bool { byte >= 48 && byte <= 57 }
+
+priv fn benchmark_duration(value: str) -> Option<u64> {
+    let negative = value.starts_with("-")
+    let at = if negative || value.starts_with("+") { 1u64 } else { 0u64 }
+    if value[at..value.len()] == "0" { return .Some(0) }
+    if at == value.len() { return .None }
+    let limit = if negative { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let total = 0u64
+    while at < value.len() {
+        let whole_start = at
+        while at < value.len() && duration_digit(value.byte(at)) { at += 1 }
+        let whole_end = at
+        if at < value.len() && value.byte(at) == 46 { at += 1 }
+        let fraction_start = at
+        while at < value.len() && duration_digit(value.byte(at)) { at += 1 }
+        let fraction_end = at
+        if whole_start == whole_end && fraction_start == fraction_end { return .None }
+        let whole = if whole_start == whole_end { 0u64 }
+            else { number(value[whole_start..whole_end]) ?? std.u64.MAX }
+        while at < value.len() && value.byte(at) != 46 && !duration_digit(value.byte(at)) { at += 1 }
+        let unit = match value[fraction_end..at] {
+            "ns" => 1u64,
+            "us" | "µs" | "μs" => 1_000u64,
+            "ms" => 1_000_000u64,
+            "s" => 1_000_000_000u64,
+            "m" => 60_000_000_000u64,
+            "h" => 3_600_000_000_000u64,
+            _ => return .None,
+        }
+        if whole > (limit - total) / unit { return .None }
+        total += whole * unit
+        // Long multiplication from right to left retains the whole nanoseconds.
+        let fraction = 0u64
+        for offset in 0..fraction_end - fraction_start {
+            let digit = value.byte(fraction_end - 1 - offset).to_u64() - 48
+            fraction = (fraction + digit * unit) / 10
+        }
+        if fraction > limit - total { return .None }
+        total += fraction
+    }
+    .Some(if negative { 0u64 } else { total })
+}
+
 priv fn missing_value(name: str) -> str {
     match name {
         "--query" | "--filter" => "query string required",
         "--prompt" => "prompt string required",
         "--expect" => "key names required",
         "--delimiter" => "delimiter required",
+        "--threads" => "number of threads required",
+        "--bench" => "duration required (e.g. 3s, 500ms)",
         _ => "value required for $name",
     }
 }
@@ -389,17 +527,33 @@ priv fn is_switch(name: str) -> bool {
         "--no-multi" | "--select-1" | "--no-select-1" | "--exit-0" | "--no-exit-0" |
         "--print-query" | "--no-print-query" | "--help" | "--version" | "--man" |
         "--bash" | "--zsh" | "--fish" | "--nushell" | "--cycle" | "--no-cycle" |
-        "--no-wrap" | "--header-first" | "--no-header-first" | "--no-input" |
+        "--no-wrap" | "--multi-line" | "--no-multi-line" | "--header-first" | "--no-header-first" | "--no-input" |
         "--input" | "--reverse" | "--no-reverse" | "--no-border" | "--no-clear" |
         "--clear" | "--mouse" | "--no-mouse" | "--no-color" | "--no-bold" |
-        "--bold" | "--unicode" | "--no-unicode" | "--no-separator" |
+        "--bold" | "--unicode" | "--no-unicode" | "--ambidouble" | "--no-ambidouble" | "--no-separator" |
         "--keep-right" | "--no-keep-right" | "--no-hscroll" | "--hscroll" |
         "--raw" | "--no-raw" | "--track" | "--no-track" | "--filepath-word" |
         "--no-filepath-word" | "--highlight-line" | "--no-highlight-line" |
-        "--no-preview" | "--info-inline" | "--no-height" | "--no-history" | "--no-expect" |
+        "--no-preview" | "--info-inline" | "--no-info" | "--no-tty-default" | "--black" | "--no-height" | "--no-history" | "--no-expect" |
         "--no-border-label" | "--no-gap" | "--no-gap-line" | "--no-scrollbar" | "--no-popup" => true,
         _ => false,
     }
+}
+
+priv fn label_position(value: str) -> Result<(i64, bool), str> {
+    let column = 0i64
+    let bottom = false
+    for item in value.split(":") {
+        if item == "top" {
+            bottom = false
+        } else if item == "bottom" {
+            bottom = true
+        } else {
+            let .Some(number) = signed_number(item) else { return .Err("not a valid integer: $item") }
+            column = number
+        }
+    }
+    .Ok((column, bottom))
 }
 
 priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Option<str> {
@@ -423,6 +577,15 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             }
         },
         "--no-sort" => { c.sort = false },
+        "--threads" => {
+            let .Some(count) = signed_number(value) else { return .Some("number of threads required") }
+            if count < 0 { return .Some("--threads must be a positive integer") }
+            c.threads = count.to_u64()
+        },
+        "--bench" => {
+            let .Some(duration) = benchmark_duration(value) else { return .Some("invalid duration for --bench: $value") }
+            c.benchmark_ns = duration
+        },
         "--tac" | "--no-tac" => { c.tac = name == "--tac" },
         "--literal" | "--no-literal" => { c.literal = name == "--literal" },
         "--disabled" | "--enabled" => { c.disabled = name == "--disabled" },
@@ -445,11 +608,13 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
         "--exit-0" | "--no-exit-0" => { c.exit0 = name == "--exit-0" },
         "--expect" => {
             if value.is_empty() { return .Some("key names required") }
+            if b4b.terminal.check_expectations(value) is .Some(message) { return .Some(message.clone()) }
             if !c.expect.is_empty() && !value.is_empty() { c.expect.push(",") }
             c.expect.push(value)
         },
         "--no-expect" => { c.expect = "" },
         "--bind" => {
+            if b4b.terminal.check_bindings(value) is .Some(message) { return .Some(message.clone()) }
             c.bindings.push(value.clone())
             if !c.bind.is_empty() && !value.is_empty() { c.bind.push(",") }
             c.bind.push(value)
@@ -457,6 +622,7 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
         "--prompt" => { c.prompt = value.clone() },
         "--scheme" => {
             c.scheme_explicit = true
+            c.tiebreak = ""
             c.scheme = match value {
                 "default" => 0,
                 "path" => 1,
@@ -464,9 +630,9 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
                 _ => return .Some("invalid scoring scheme: $value (expected: default|path|history)"),
             }
         },
-        "--nth" => {
+        "--nth" | "--id-nth" => {
             if !b4b.template.valid_range(value) { return .Some("invalid format: $value") }
-            c.nth = value.clone()
+            if name == "--nth" { c.nth = value.clone() } else { c.id_nth = value.clone() }
         },
         "--with-nth" => {
             if b4b.template.validate(value) is .Some(message) { return .Some(message.clone()) }
@@ -476,7 +642,15 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             if b4b.template.validate(value) is .Some(message) { return .Some(message.clone()) }
             c.accept_nth = value.clone()
         },
-        "--delimiter" => { c.delimiter = value.replace("\\t", "\t") },
+        "--delimiter" => {
+            // NUL cannot occur in argv. Use it to distinguish an empty operand from the default.
+            c.delimiter = if value.is_empty() { "\x00" } else { value.replace("\\t", "\t") }
+        },
+        "--tabstop" => {
+            let .Some(width) = signed_number(value) else { return .Some("tab stop required") }
+            if width <= 0 { return .Some("tab stop must be a positive integer") }
+            c.tabstop = width.to_u64()
+        },
         "--tiebreak" => {
             if validate_tiebreak(value) is .Some(message) { return .Some(message.clone()) }
             c.tiebreak = value.clone()
@@ -559,23 +733,53 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
         },
         "--border-label" => { c.border_label = value.clone() },
         "--no-border-label" => { c.border_label = "" },
-        "--border-label-pos" => {
-            let column = 0i64
-            let bottom = false
-            for item in value.split(":") {
-                if item == "top" {
-                    bottom = false
-                } else if item == "bottom" {
-                    bottom = true
-                } else {
-                    let .Some(number) = signed_number(item) else { return .Some("not a valid integer: $item") }
-                    column = number
-                }
+        "--border-label-pos" | "--list-label-pos" | "--input-label-pos" | "--preview-label-pos" | "--header-label-pos" | "--footer-label-pos" => {
+            let (column, bottom) = match label_position(value) {
+                .Ok(position) => position,
+                .Err(message) => return .Some(message.clone()),
             }
-            c.border_label_pos = value.clone()
-            c.border_label_column = column
-            c.border_label_bottom = bottom
+            match name {
+                "--border-label-pos" => { c.border_label_pos = value.clone(); c.border_label_column = column; c.border_label_bottom = bottom },
+                "--list-label-pos" => { c.list_label_column = column; c.list_label_bottom = bottom },
+                "--input-label-pos" => { c.input_label_column = column; c.input_label_bottom = bottom },
+                "--preview-label-pos" => { c.preview_label_column = column; c.preview_label_bottom = bottom },
+                "--header-label-pos" => { c.header_label_column = column; c.header_label_bottom = bottom },
+                "--footer-label-pos" => { c.footer_label_column = column; c.footer_label_bottom = bottom },
+                _ => (),
+            }
         },
+        "--list-label" | "--no-list-label" => { c.list_label = value.clone() },
+        "--input-label" | "--no-input-label" => { c.input_label = value.clone() },
+        "--preview-label" | "--no-preview-label" => { c.preview_label = value.clone() },
+        "--header-label" | "--no-header-label" => { c.header_label = value.clone() },
+        "--footer-label" | "--no-footer-label" => { c.footer_label = value.clone() },
+        "--list-border" | "--no-list-border" | "--input-border" | "--no-input-border" | "--preview-border" | "--no-preview-border" | "--header-border" | "--no-header-border" | "--footer-border" | "--no-footer-border" | "--header-lines-border" | "--no-header-lines-border" => {
+            let border = if name.starts_with("--no-") { "none" } else if explicit { value.clone() } else { "rounded" }
+            if !optional_word("--border", border) || (border == "inline" && name != "--header-border" && name != "--header-lines-border" && name != "--footer-border") {
+                return .Some("invalid border style: $border")
+            }
+            match name {
+                "--list-border" | "--no-list-border" => { c.list_border = border.clone() },
+                "--input-border" | "--no-input-border" => { c.input_border = border.clone() },
+                "--preview-border" | "--no-preview-border" => { c.preview_border = border.clone() },
+                "--header-border" | "--no-header-border" => { c.header_border = border.clone() },
+                "--footer-border" | "--no-footer-border" => { c.footer_border = border.clone() },
+                "--header-lines-border" => { c.header_lines_border = border.clone() },
+                "--no-header-lines-border" => { c.header_lines_border = "" },
+                _ => (),
+            }
+        },
+        "--preview-wrap-sign" => { c.preview_wrap_sign = value.clone() },
+        "--freeze-left" | "--freeze-right" => {
+            let .Some(count) = number(value) else { return .Some("not a valid integer: $value") }
+            if name == "--freeze-left" { c.freeze_left = count } else { c.freeze_right = count }
+        },
+        "--marker-multi-line" => { c.marker_multi_line = value.clone() },
+        "--gutter" | "--gutter-raw" => {
+            if value.str_width() > 1 { return .Some("gutter display width should be 1") }
+            if name == "--gutter" { c.gutter = value.clone() } else { c.gutter_raw = value.clone() }
+        },
+        "--jump-labels" => { c.jump_labels = value.clone() },
         "--ellipsis" => { c.ellipsis = value.clone() },
         "--gap" => {
             let gap = if explicit {
@@ -603,14 +807,45 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             c.scrollbar = ""
             c.no_scrollbar = true
         },
-        "--info" => { c.info = value.clone() },
+        "--info" => {
+            match value {
+                "default" | "right" | "hidden" | "inline" | "inline-right" => (),
+                _ => {
+                    if !value.starts_with("inline:") && !value.starts_with("inline-right:") {
+                        return .Some("invalid info style (expected: default|right|hidden|inline[-right][:PREFIX])")
+                    }
+                },
+            }
+            c.info = value.clone()
+        },
+        "--info-command" => { c.info_command = value.clone() },
         "--info-inline" => { c.info = "inline" },
+        "--no-info" => { c.info = "hidden" },
+        "--tty-default" => { c.tty_default = value.clone() },
+        "--no-tty-default" => { c.tty_default = "" },
+        "--black" => {
+            let _ = c.color.apply("bg:black")
+            c.no_color = c.color.monochrome()
+        },
         "--no-input" | "--input" => { c.no_input = name == "--no-input" },
         "--pointer" => { c.pointer = value.clone() },
         "--marker" => { c.marker = value.clone() },
         "--preview" => { c.preview = value.clone() },
         "--no-preview" => { c.preview = "" },
-        "--preview-window" => { c.preview_window = value.clone() },
+        "--preview-window" => {
+            if invalid_preview_window(value, false) is .Some(invalid) {
+                return .Some("invalid preview window option: $invalid")
+            }
+            // Unlike section border options, repeated window specifications accumulate.
+            if !c.preview_window.is_empty() { c.preview_window.push(",") }
+            c.preview_window.push(value)
+            let prefix_end = value.find("<") ?? value.len()
+            for field in value[0u64..prefix_end].clone().replace(":", ",").split(",") {
+                if field == "default" || field == "border" || field == "noborder" || field.starts_with("border-") {
+                    c.preview_border = ""
+                }
+            }
+        },
         "--history" => { c.history = value.clone() },
         "--no-history" => { c.history = "" },
         "--history-size" => {
@@ -619,9 +854,10 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             c.history_size = count
         },
         "--with-shell" => { c.with_shell = value.clone() },
-        "--listen" => {
+        "--listen" | "--listen-unsafe" => {
             if explicit && value.is_empty() { return .Some("invalid listen address: $value") }
             c.listen = if explicit { value.clone() } else { "0" }
+            c.listen_unsafe = name == "--listen-unsafe"
         },
         "--walker" => {
             let kind = false
@@ -644,6 +880,7 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             c.color.base = "bw"
         },
         "--no-bold" | "--bold" => { c.no_bold = name == "--no-bold" },
+        "--ambidouble" | "--no-ambidouble" => { c.ambidouble = name == "--ambidouble" },
         "--no-unicode" | "--unicode" => { c.no_unicode = name == "--no-unicode" },
         "--margin" => { c.margin = value.clone() },
         "--padding" => { c.padding = value.clone() },
@@ -652,6 +889,8 @@ priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Op
             c.wrap = if explicit { value.clone() } else { "char" }
         },
         "--no-wrap" => { c.wrap = "" },
+        "--wrap-sign" => { c.wrap_sign = value.clone() },
+        "--multi-line" | "--no-multi-line" => { c.multi_line = name == "--multi-line" },
         "--separator" => {
             c.separator = value.clone()
             c.no_separator = false
@@ -700,6 +939,8 @@ Search
   -i, --ignore-case         Ignore case (+i forces case-sensitive matching)
       --smart-case          Respect case when the query contains uppercase text
       --scheme=NAME         Choose default, path, or history scoring
+      --algo=v1|v2          Choose the fuzzy matching algorithm
+      --tiebreak=CRITERIA   Break score ties by length, chunk, pathname, or position
       --literal             Disable character normalization
   -n, --nth=FIELDS          Search only selected fields
       --with-nth=FIELDS     Display selected fields
@@ -707,7 +948,10 @@ Search
   -d, --delimiter=REGEX     Split fields using this delimiter
   +s, --no-sort             Preserve input order
       --tac                 Reverse input order
-      --disabled            Do not restrict results by query
+      --disabled            Keep the list independent of the query
+      --raw                 Keep nonmatches visible in input order
+      --track               Track the current item as results update
+      --sync                Wait for input to finish before showing the picker
       --tail=N              Keep only the last N records
 
 Input and output
@@ -716,6 +960,8 @@ Input and output
       --ansi                Interpret ANSI style sequences
   -q, --query=TEXT          Set the initial search query
   -f, --filter=TEXT         Print matches without opening a terminal interface
+      --threads=N          Set the maximum number of matcher workers
+      --bench=DURATION     Benchmark repeated filter runs
   -1, --select-1            Accept a single match automatically
   -0, --exit-0              Close automatically when there are no matches
       --print-query         Print the final query before results
@@ -726,9 +972,23 @@ Terminal
       --bind=BINDINGS       Configure keys and actions
       --layout=LAYOUT       Use default, reverse, or reverse-list layout
       --height=HEIGHT       Set the terminal interface height
-      --popup[=OPTIONS]     Show a floating popup inside tmux
+      --min-height=HEIGHT   Set the minimum height for a percentage layout
+      --margin=SIDES        Leave space outside the outer border
+      --padding=SIDES       Leave space inside the outer border
+      --popup[=OPTIONS]     Show a floating popup inside tmux or Zellij
       --tmux[=OPTIONS]      Alias for --popup
       --border[=STYLE]      Draw a frame
+      --list-border[=STYLE] Frame the results
+      --input-border[=STYLE] Frame the prompt
+      --header-border[=STYLE] Frame the sticky header
+      --header-lines-border[=STYLE] Frame the initial input records
+      --footer-border[=STYLE] Frame the footer
+      --preview-border[=STYLE] Frame the preview
+      --wrap[=MODE]         Wrap long entries by character or word
+      --wrap-sign=TEXT      Set the continuation marker
+      --tabstop=N           Set the width of a tab stop
+      --no-multi-line       Display NUL-delimited records on one row
+      --id-nth=FIELDS       Identify entries across reloads
       --border-label=TEXT   Label the outer border
       --border-label-pos=N  Set the label column and optionally append :bottom
       --style=PRESET        Apply default, minimal, or full styling
@@ -739,11 +999,25 @@ Terminal
       --scrollbar[=CHARS]   Set list and preview scrollbar characters
       --cycle               Wrap movement at the ends of the list
       --prompt=TEXT         Set the input prompt
+      --ghost=TEXT          Hint shown when the query is empty
+      --info=STYLE          Place or hide the match counter
+      --info-command=CMD    Generate the counter text
+      --no-input            Hide the input field
       --header=TEXT         Set the header
+      --footer=TEXT         Set the footer
       --header-lines=N      Reserve the first N input lines for the header
       --preview=COMMAND     Set the preview command
+      --preview-window=SPEC Place, size, and configure the preview
       --history=FILE        Read and save search history
-      --listen[=ADDRESS]    Receive actions over a local HTTP listener
+      --with-shell=COMMAND  Set the shell and flags for child commands
+      --listen[=ADDRESS]    Receive actions over HTTP or a Unix socket
+      --listen-unsafe[=ADDR] Allow remote command actions with authentication
+
+Shell integration
+      --bash                Print Bash bindings and completions
+      --zsh                 Print Zsh widgets and completions
+      --fish                Print Fish functions and bindings
+      --nushell             Print Nushell bindings
 
 File traversal
       --walker=KINDS        Choose file, dir, follow, and hidden
@@ -754,7 +1028,9 @@ Environment
   FZF_DEFAULT_COMMAND      Command that provides candidates when stdin is a terminal
   FZF_DEFAULT_OPTS          Default CLI options
   FZF_DEFAULT_OPTS_FILE     File containing default CLI options
+  FZF_API_KEY               API key for the HTTP listener
 
+      --man                 Show examples, actions, and field syntax
       --help                Show this help
       --version             Show the program version
 "#

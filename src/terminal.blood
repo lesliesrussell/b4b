@@ -1,5 +1,11 @@
 namespace b4b.terminal
 
+pub enum BootSource {
+    Buffered,
+    Walk,
+    Command(std.sys.Command),
+}
+
 pub struct Selection {
     input: b4b.source.Input,
     query: str,
@@ -8,6 +14,8 @@ pub struct Selection {
     status: u8,
     error: str = "",
     emit_query: bool = false,
+    printed: Vec<str> = [],
+    replacement: Option<std.sys.Command> = .None,
 }
 
 priv layer ExitBridge: std.os.TermExitBridge needs { std.os.Libc } {
@@ -26,6 +34,10 @@ priv layer WaitBridge: std.os.TermWaitBridge needs { std.os.Libc } {
     }
 }
 
+extern service TtyDevice {
+    fn name(fd: i32, @ptr mut path: [u8], capacity: u64) -> i32 = "ttyname_r"
+}
+
 priv const ESC: str = "\x1b"
 priv const RESET: str = "\x1b[0m"
 priv const CLEAR_LINE: str = "\x1b[2K"
@@ -42,10 +54,43 @@ priv struct Key {
     name: str,
     text: str = "",
     row: u64 = 0,
+    column: u64 = 0,
+}
+
+priv struct ReloadRequest {
+    command: std.sys.Command,
+    sync: bool,
+}
+
+priv struct ReloadState {
+    sync: bool = false,
+    started: bool = false,
+    tracked: Option<str> = .None,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv struct BackgroundRequest {
+    command: std.sys.Command,
+    property: str,
+}
+
+priv struct BackgroundJob {
+    child: Option<std.sys.IoChild>,
+    output: std.bytes.Bytes,
+    property: str,
+}
+
+priv struct Click {
+    section: str,
+    row: u64,
+    column: u64,
+    word: str = "",
+    field: u64 = 0,
 }
 
 priv struct State {
     query: str,
+    search_query: Option<str> = .None,
     cursor: u64,
     ranked: Vec<u64>,
     raw_matches: Set<u64> = Set.new(),
@@ -53,17 +98,49 @@ priv struct State {
     focus: u64 = 0,
     offset: u64 = 0,
     selected: Vec<u64>,
+    excluded: Set<u64> = Set.new(),
+    tracking_current: bool = false,
+    unbound: Set<str> = Set.new(),
+    disabled_bindings: bool = false,
+    jump_mode: bool = false,
+    pending_events: Vec<str> = [],
+    wait_actions: Vec<str> = [],
+    wait_remote: bool = false,
+    cancel_background: bool = false,
+    background_requests: Vec<BackgroundRequest> = [],
+    action: str = "",
+    key: str = "",
+    click: Option<Click> = .None,
+    info_text: Option<str> = .None,
+    printed: Vec<str> = [],
+    replacement: Option<std.sys.Command> = .None,
+    scratch: str = "",
+    header_visible: bool = true,
+    coordinate_rows: u64 = 0,
+    coordinate_cols: u64 = 0,
+    content_area: Rect = Rect {},
+    last_input_ms: u64 = 0,
+    now_ms: u64 = 0,
+    source_revision: u64 = 0,
+    remote_focus: bool = false,
+    reading: bool = true,
     history: Vec<str>,
     history_at: u64 = 0,
     history_draft: str = "",
     preview_visible: bool,
+    preview_override: Option<str> = .None,
     preview_item: Option<u64> = .None,
+    preview_started: bool = false,
+    preview_area: Rect = Rect {},
     preview_query: str = "",
     preview_selected: Vec<u64> = [],
     preview_text: str = "",
     preview_scroll: u64 = 0,
+    preview_manual_scroll: bool = false,
     paste: bool = false,
     input_changed: bool = false,
+    refresh_header: bool = false,
+    reload_request: Option<ReloadRequest> = .None,
     results_changed: bool = false,
     results_from_remote: bool = false,
     emit_query: bool = false,
@@ -72,18 +149,59 @@ priv struct State {
 }
 
 priv struct Terminal {
-    fd: i32,
-    input: i32,
-    setup: str,
-    cleanup: str,
-    inline_clear: str,
+    fd: i32 = -1i32,
+    input: i32 = -1i32,
+    console: Option<b4b.win_terminal.Console> = .None,
+    setup: str = "",
+    cleanup: str = "",
+    inline_clear: str = "",
+}
+
+@derive(Copy)
+priv struct Rect {
+    top: u64 = 0,
+    left: u64 = 0,
+    rows: u64 = 0,
+    cols: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Edges {
+    top: u64 = 0,
+    right: u64 = 0,
+    bottom: u64 = 0,
+    left: u64 = 0,
+}
+
+priv struct Section {
+    name: str,
+    kind: str,
+    line_at_bottom: bool = false,
+}
+
+priv struct Panel {
+    rect: Rect,
+    edges: Edges,
+    style: str,
+    name: str,
+    embedded: bool = false,
+}
+
+priv struct PreviewLayout {
+    position: str = "right",
+    size: str = "50%",
+    border: str = "",
+    wrap: str = "",
+    follow: bool = false,
+    cycle: bool = false,
+    info: bool = true,
+    header: u64 = 0,
+    offset: str = "",
 }
 
 priv struct Geometry {
     rows: u64,
-    cols: u64,
-    content_top: u64,
-    total_content: u64,
+    content: Rect,
     list_top: u64,
     list_rows: u64,
     list_extent: u64,
@@ -94,15 +212,16 @@ priv struct Geometry {
     preview_left: u64,
     preview_cols: u64,
     left: u64,
-    width: u64,
-    header_top: u64,
-    header_rows: u64,
-    footer_top: u64,
-    footer_rows: u64,
+    fixed_area: Rect,
+    header_area: Rect,
+    fixed_count: u64,
+    footer_area: Rect,
+    input_area: Rect,
     prompt_row: u64,
     info_row: u64,
     has_info: bool,
-    border: bool,
+    panes: Vec<Panel>,
+    preview: PreviewLayout,
     reverse: bool,
 }
 
@@ -118,8 +237,76 @@ priv fn restore_tty(fd: i32, input: i32, leave_inline: str) needs { std.os.Libc 
     let _ = std.os.term_leave(input)
 }
 
-priv fn display_size(fd: i32) -> std.sys.Winsize needs { std.os.Libc } {
-    std.os.term_winsize(fd) ?? std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 }
+priv fn open_tty_output(path: str) -> i32 needs { std.os.Libc } {
+    if path.is_empty() { return -1i32 }
+    try { std.os.into_raw(move std.os.open(path, std.os.O_RDWR, 0u32)?) }
+    catch { std.os.Errno { .. } => -1i32 }
+}
+
+priv fn open_terminal(config: b4b.options.Config) -> Option<Terminal>
+    needs { std.os.Libc, b4b.win_terminal.WinConsole, TtyDevice } {
+    if std.os.target() is .Windows {
+        let .Some(console) = b4b.win_terminal.open() else { return .None }
+        return .Some(Terminal { console: .Some(move console) })
+    }
+    let path = config.tty_default.clone()
+    let fd = open_tty_output(path)
+    if fd < 0i32 {
+        let buffer = [0u8; 1024]
+        if TtyDevice.name(2i32, mut buffer, buffer.len) != 0i32 { return .None }
+        let end = 0u64
+        while end < buffer.len && buffer[end] != 0u8 { end += 1u64 }
+        path = std.text.from_utf8_slice(buffer[0u64..end]) ?? ""
+        fd = open_tty_output(path)
+        if fd < 0i32 { return .None }
+    }
+    let input = try { std.os.open(path, std.os.O_RDWR | std.os.O_NONBLOCK, 0u32)? } catch {
+        std.os.Errno { .. } => { close_tty(fd); return .None },
+    }
+    .Some(Terminal { fd, input: std.os.into_raw(move input) })
+}
+
+priv fn display_size(tty: Terminal) -> std.sys.Winsize needs { std.os.Libc, b4b.win_terminal.WinConsole } {
+    if std.os.target() is .Windows && tty.console is .Some(console) { return b4b.win_terminal.size(console) }
+    std.os.term_winsize(tty.fd) ?? std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 }
+}
+
+priv fn write_terminal(tty: Terminal, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows && tty.console is .Some(console) { return b4b.win_terminal.write(console, bytes) }
+    try { std.os.write_raw_all(tty.fd, bytes)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn resume_terminal(tty: Terminal) -> bool needs { std.os.Libc, std.os.TermExitBridge, b4b.win_terminal.WinConsole } {
+    if std.os.target() is .Windows && tty.console is .Some(console) { return b4b.win_terminal.enter(console, tty.setup, tty.cleanup) }
+    std.os.term_enter(tty.input, tty.fd) == 0i32 && std.os.term_exit_step_for(tty.fd, 1i32, tty.setup, tty.cleanup) == 0i32
+}
+
+priv fn suspend_terminal(tty: Terminal) needs { std.os.Libc, b4b.win_terminal.WinConsole } {
+    if std.os.target() is .Windows && tty.console is .Some(console) {
+        b4b.win_terminal.leave(console, tty.cleanup, tty.inline_clear)
+        return
+    }
+    restore_tty(tty.fd, tty.input, tty.inline_clear)
+}
+
+priv fn close_terminal(move tty: Terminal) needs { std.os.Libc, b4b.win_terminal.WinConsole } {
+    suspend_terminal(tty)
+    if std.os.target() is .Windows {
+        if move tty.console is .Some(console) { b4b.win_terminal.close(move console) }
+        return
+    }
+    close_tty(tty.input)
+    close_tty(tty.fd)
+}
+
+priv fn wait_terminal(mut tty: Terminal, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge, b4b.win_terminal.WinConsole } {
+    if std.os.target() is .Windows {
+        let .Some(console) = move tty.console else { tty.console = .None; return -std.os.ENOTTY }
+        let result = b4b.win_terminal.wait(mut console, ns)
+        tty.console = .Some(move console)
+        return result
+    }
+    std.os.term_wait_for(tty.input, tty.input, tty.fd, ns)
 }
 
 priv fn force_minimum(value: u64, default_value: u64) -> u64 {
@@ -128,13 +315,25 @@ priv fn force_minimum(value: u64, default_value: u64) -> u64 {
 
 priv fn portion(size: str, extent: u64) -> u64 {
     if size.ends_with("%") {
-        let fraction = std.num.parse_u64(size[0u64..size.len() - 1u64]) ?? 0u64
-        return extent * std.num.min(fraction, 100u64) / 100u64
+        let fraction = std.num.parse_f64(size[0u64..size.len() - 1u64]) ?? 0.0
+        if !(fraction > 0.0) { return 0u64 }
+        return (extent.to_f64() * std.num.min(fraction, 100.0) / 100.0).to_u64()
     }
     std.num.min(std.num.parse_u64(size) ?? 0u64, extent)
 }
 
-priv fn screen_height(config: b4b.options.Config, rows: u64, count: u64) -> u64 {
+priv fn frame_rows(kind: str, config: b4b.options.Config) -> u64 {
+    let edges = frame_edges(kind, config)
+    edges.top + edges.bottom
+}
+
+priv fn height_insets(config: b4b.options.Config, rows: u64) -> u64 {
+    let (top, _, bottom, _) = insets(config.margin, rows, 0u64)
+    let (pad_top, _, pad_bottom, _) = insets(config.padding, rows, 0u64)
+    top + bottom + pad_top + pad_bottom + frame_rows(config.border, config)
+}
+
+priv fn screen_height(config: b4b.options.Config, rows: u64, cols: u64, count: u64) -> u64 {
     if config.height.is_empty() { return rows }
     let adaptive = config.height.starts_with("~")
     let spec = if adaptive { config.height[1u64..config.height.len()].clone() } else { config.height.clone() }
@@ -142,10 +341,49 @@ priv fn screen_height(config: b4b.options.Config, rows: u64, count: u64) -> u64 
     let amount = if negative { spec[1u64..spec.len()].clone() } else { spec.clone() }
     let requested = portion(amount, rows)
     let height = if negative { rows - requested } else { requested }
-    let min_spec = if config.min_height.ends_with("+") { config.min_height[0u64..config.min_height.len() - 1u64].clone() } else { config.min_height.clone() }
-    let min_height = if amount.ends_with("%") { std.num.parse_u64(min_spec) ?? 10u64 } else { 1u64 }
-    let height = std.num.min(rows, std.num.max(height, min_height))
-    if adaptive { std.num.min(height, count + 6u64) } else { height }
+    let minimum_grows = config.min_height.ends_with("+")
+    let min_spec = if minimum_grows { config.min_height[0u64..config.min_height.len() - 1u64].clone() } else { config.min_height.clone() }
+    let minimum = std.num.min(rows, std.num.parse_u64(min_spec) ?? 10u64)
+    let prompt = if config.no_input { 0u64 } else if config.info == "inline" || config.info.starts_with("inline:") { 1u64 } else { 2u64 }
+    let header = if config.header.is_empty() { 0u64 } else { config.header.lines().len() }
+    let section_rows = frame_rows(section_border(config.list_border, "none", config), config)
+        + if prompt > 0u64 { frame_rows(section_border(config.input_border, "none", config), config) } else { 0u64 }
+    let header_rows = if header > 0u64 { header + frame_rows(section_border(config.header_border, "none", config), config) } else { 0u64 }
+    let preview = preview_layout(config.preview_window, Rect { rows, cols }, config)
+    let stacked = !config.preview.is_empty() && (preview.position == "up" || preview.position == "down" || preview.position == "next")
+        && portion(preview.size, 10000u64) > 0u64
+    let preview_frame = if stacked { frame_rows(preview.border, config) } else { 0u64 }
+    let least = prompt + 1u64
+    let required = least
+    let maximum = height
+    if amount.ends_with("%") {
+        if minimum_grows {
+            let header_lines = if config.header_lines > 0u64 { std.num.min(rows, config.header_lines) + 2u64 } else { 0u64 }
+            required = std.num.max(required, minimum + prompt + section_rows + header_rows + header_lines)
+            if stacked { required += 10u64 + preview_frame }
+        } else { maximum = std.num.max(height, minimum) }
+    }
+    // Percentage insets depend on the physical height, including the inset
+    // itself. Find the first size with enough interior rows.
+    maximum = std.num.min(rows, std.num.max(maximum, required))
+    while maximum < rows && maximum < required + height_insets(config, maximum) { maximum += 1u64 }
+    if !adaptive { return maximum }
+    let footer_rows = if config.footer.is_empty() { 0u64 } else {
+        config.footer.lines().len() + frame_rows(section_border(config.footer_border, "line", config), config)
+    }
+    let header_lines_frame = if count > 0u64 && config.header_lines > 0u64 && !config.header_lines_border.is_empty() {
+        frame_rows(config.header_lines_border, config)
+    } else { 0u64 }
+    let content = std.num.min(count, rows) + prompt + section_rows + header_rows + header_lines_frame + footer_rows
+    let adjusted = if !stacked { content }
+        else if preview.size.ends_with("%") {
+            let percent = std.num.parse_f64(preview.size[0u64..preview.size.len() - 1u64]) ?? 50.0
+            if percent >= 100.0 { rows }
+            else { std.num.max(content + preview_frame + 1u64, (content.to_f64() * 100.0 / (100.0 - percent)).to_u64()) }
+        } else { content + preview_frame + portion(preview.size, rows) }
+    let desired = std.num.max(adjusted, least)
+    std.num.min(maximum, desired + height_insets(config, desired))
+
 }
 
 priv fn insets(spec: str, rows: u64, cols: u64) -> (u64, u64, u64, u64) {
@@ -159,110 +397,314 @@ priv fn insets(spec: str, rows: u64, cols: u64) -> (u64, u64, u64, u64) {
     }
 }
 
-priv fn border_kind(config: b4b.options.Config) -> str {
-    if config.border != "none" { return config.border.clone() }
+priv fn section_border(value: str, fallback: str, config: b4b.options.Config) -> str {
+    if !value.is_empty() { return value.clone() }
     if config.style == "full" { return config.style_border.clone() }
-    "none"
+    fallback.clone()
 }
+
+priv fn frame_edges(kind: str, config: b4b.options.Config) -> Edges {
+    let (_, side, _, _, _, _) = frame_chars(kind, !config.no_unicode)
+    let width = display_width(side, config)
+    match kind {
+        "" | "none" => Edges {},
+        "line" | "inline" | "top" => Edges { top: 1 },
+        "bottom" => Edges { bottom: 1 },
+        "vertical" => Edges { left: width, right: width },
+        "horizontal" => Edges { top: 1, bottom: 1 },
+        "left" => Edges { left: width },
+        "right" => Edges { right: width },
+        _ => Edges { top: 1, bottom: 1, left: width, right: width },
+    }
+}
+
+priv fn inset_rect(area: Rect, edges: Edges) -> Rect {
+    Rect {
+        top: area.top + edges.top, left: area.left + edges.left,
+        rows: area.rows - edges.top - edges.bottom, cols: area.cols - edges.left - edges.right,
+    }
+}
+
+priv fn panel(rect: Rect, spec: Section, config: b4b.options.Config) -> Panel {
+    let style = if spec.kind == "line" || spec.kind == "inline" {
+        if spec.line_at_bottom { "bottom" } else { "top" }
+    } else { spec.kind.clone() }
+    let edges = frame_edges(style, config)
+    if edges.top + edges.bottom >= rect.rows || edges.left + edges.right >= rect.cols { edges = Edges {} }
+    Panel { rect, edges, style, name: spec.name.clone(), embedded: spec.kind == "inline" }
+}
+
+priv fn body(pane: Panel) -> Rect { inset_rect(pane.rect, pane.edges) }
+
+priv fn add_section(mut panes: Vec<Panel>, mut area: Rect, spec: Section, height: u64, config: b4b.options.Config) -> Rect {
+    let rect = Rect { top: area.top, left: area.left, rows: height, cols: area.cols }
+    let pane = panel(rect, spec, config)
+    let inside = body(pane)
+    area.top += height
+    area.rows -= height
+    if height > 0 { panes.push(move pane) }
+    inside
+}
+
+priv fn preview_visibility(spec: str, initial: bool) -> bool {
+    let visible = initial
+    for field in spec.replace(":", ",").split(",") {
+        if field == "hidden" { visible = false }
+        if field == "nohidden" || field == "default" { visible = true }
+    }
+    visible
+}
+
+priv fn preview_options(mut layout: PreviewLayout, option: str) {
+    for field in option.replace(":", ",").split(",") {
+        if field == "up" || field == "down" || field == "left" || field == "right" || field == "next" {
+            layout.position = field.clone()
+        } else if field.ends_with("%") || (try { std.num.parse_u64(field)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }) {
+            layout.size = field.clone()
+        } else if field == "border" || field == "noborder" {
+            layout.border = if field == "border" { "rounded" } else { "none" }
+        } else if field.starts_with("border-") {
+            layout.border = field[7u64..field.len()].clone()
+        } else if field == "wrap" || field == "wrap-word" || field == "nowrap" {
+            layout.wrap = if field == "nowrap" { "" } else if field == "wrap-word" { "word" } else { "char" }
+        } else if field == "follow" || field == "nofollow" {
+            layout.follow = field == "follow"
+        } else if field == "noinfo" || field == "info" {
+            layout.info = field == "info"
+        } else if field == "cycle" || field == "nocycle" {
+            layout.cycle = field == "cycle"
+        } else if field.starts_with("~") {
+            layout.header = std.num.parse_u64(field[1u64..field.len()]) ?? 0u64
+        } else if field.starts_with("+") {
+            layout.offset = field[1u64..field.len()].clone()
+        } else if field == "default" {
+            layout = PreviewLayout {}
+        }
+    }
+}
+
+priv fn preview_layout(spec: str, area: Rect, config: b4b.options.Config) -> PreviewLayout {
+    let layout = PreviewLayout {}
+    let alternate = spec.find("<") ?? spec.len()
+    preview_options(mut layout, spec[0u64..alternate].clone())
+    if alternate < spec.len() {
+        let suffix = spec[alternate + 1u64..spec.len()]
+        let open = suffix.find("(") ?? suffix.len()
+        let close = suffix.find(")") ?? suffix.len()
+        if open < close && close < suffix.len() {
+            let limit = std.num.parse_u64(suffix[0u64..open]) ?? 0u64
+            let outer = area
+            let pane = split_preview(mut outer, layout)
+            let size = if layout.position == "up" || layout.position == "down" { pane.rows } else { pane.cols }
+            if size < limit {
+                layout = PreviewLayout {}
+                preview_options(mut layout, suffix[open + 1u64..close].clone())
+            }
+            preview_options(mut layout, suffix[close + 1u64..suffix.len()].clone())
+        }
+    }
+    if !config.preview_border.is_empty() { layout.border = config.preview_border.clone() }
+    if layout.border.is_empty() { layout.border = section_border("", "rounded", config) }
+    layout
+}
+
+priv fn split_preview(mut area: Rect, layout: PreviewLayout) -> Rect {
+    let vertical = layout.position == "up" || layout.position == "down"
+    let extent = if vertical { area.rows } else { area.cols }
+    let wanted = portion(layout.size, extent)
+    let reserve = if vertical { 4u64 } else { 2u64 }
+    if wanted == 0 || extent <= reserve { return Rect {} }
+    let size = std.num.min(wanted, extent - reserve)
+    let first = layout.position == "up" || layout.position == "left"
+    if vertical {
+        let occupied = if first { area.top } else { area.top + area.rows - size }
+        area.rows -= size
+        if first { area.top += size }
+        Rect { top: occupied, left: area.left, rows: size, cols: area.cols }
+    } else {
+        let occupied = if first { area.left } else { area.left + area.cols - size }
+        area.cols -= size
+        if first { area.left += size }
+        Rect { top: area.top, left: occupied, rows: area.rows, cols: size }
+    }
+}
+
+priv fn desired_height(spec: Section, rows: u64, cols: u64, remaining: u64, config: b4b.options.Config) -> u64 {
+    if rows == 0 || remaining == 0 { return 0u64 }
+    let edges = frame_edges(spec.kind, config)
+    let extra = if edges.left + edges.right >= cols { 0u64 } else { edges.top + edges.bottom }
+    std.num.min(rows + extra, remaining)
+}
+
+priv fn attach_inline_sections(mut panes: Vec<Panel>, mut header: Rect, mut lines: Rect, mut footer: Rect, config: b4b.options.Config) {
+    let list_at = panes.len()
+    for index in 0..panes.len() {
+        if panes[index].name == "list" { list_at = index; break }
+    }
+    if list_at == panes.len() { return }
+    let edges = panes[list_at].edges
+    if edges.top == 0 || edges.bottom == 0 { return }
+    let top = panes[list_at].rect.top
+    let end = top + panes[list_at].rect.rows
+    let main_left = panes[list_at].rect.left
+    let main_width = panes[list_at].rect.cols
+    let first = list_at
+    while first > 0 {
+        let before = panes[first - 1u64]
+        if !before.embedded || before.rect.top + before.rect.rows != top || before.rect.left != main_left { break }
+        top = before.rect.top
+        first -= 1u64
+    }
+    let last = list_at + 1u64
+    while last < panes.len() {
+        let after = panes[last]
+        if !after.embedded || after.rect.top != end || after.rect.left != main_left { break }
+        end += after.rect.rows
+        last += 1u64
+    }
+    if first == list_at && last == list_at + 1u64 { return }
+    panes[list_at].rect.top = top
+    panes[list_at].rect.rows = end - top
+    let inner_left = main_left + edges.left
+    let inner_width = main_width - edges.left - edges.right
+    for index in first..last {
+        if index == list_at { continue }
+        let shift_down = index < list_at
+        let kind = if shift_down { "bottom" } else { "top" }
+        let rect = panes[index].rect
+        let shifted = Rect { top: if shift_down { rect.top + 1u64 } else { rect.top - 1u64 },
+            left: inner_left, rows: rect.rows, cols: inner_width }
+        let new_panel = panel(shifted, Section { name: panes[index].name.clone(), kind }, config)
+        match new_panel.name {
+            "header" => { header = body(new_panel) },
+            "header-lines" => { lines = body(new_panel) },
+            "footer" => { footer = body(new_panel) },
+            _ => (),
+        }
+        panes[index] = move new_panel
+    }
+}
+
 
 priv fn geometry(rows: u64, cols: u64, config: b4b.options.Config, state: State, header: Vec<str>, footer: Vec<str>) -> Geometry {
     let (top, right, bottom, left) = insets(config.margin, rows, cols)
-    let (pad_top, pad_right, pad_bottom, pad_left) = insets(config.padding, rows, cols)
-    let left = std.num.min(left + pad_left, cols / 4u64)
-    let right = std.num.min(right + pad_right, cols / 4u64)
-    let top = std.num.min(top + pad_top, rows / 4u64)
-    let bottom = std.num.min(bottom + pad_bottom, rows / 4u64)
-    let width = cols - left - right
-    let height = rows - top - bottom
-    let border = border_kind(config) != "none" && width >= 5u64 && height >= 5u64
-    let frame = if border { 1u64 } else { 0u64 }
-    let content_top = top + frame
-    let total_content = height - frame * 2u64
-    let inner_width = width - frame * 2u64
-    let preview_top = content_top
-    let preview_left = left + frame
-    let preview_rows = 0u64
-    let preview_cols = 0u64
-    let list_start = content_top
-    let available = total_content
-    let list_cols = inner_width
-    let position = ""
-    let fraction = ""
-    if state.preview_visible && !config.preview.is_empty() {
-        for part in config.preview_window.replace(",", ":").split(":") {
-            if part == "up" || part == "down" || part == "left" || part == "right" {
-                position = part.clone()
-            } else if part.ends_with("%") || (std.num.parse_u64(part) ?? 0u64) > 0u64 {
-                fraction = part.clone()
-            }
-        }
-        if (position == "up" || position == "down") && total_content >= 6u64 {
-            preview_rows = std.num.min(total_content - 4u64, force_minimum(portion(fraction, total_content), total_content / 2u64))
-            preview_cols = inner_width
-            available = total_content - preview_rows - 1u64
-            if position == "up" {
-                list_start = content_top + preview_rows + 1u64
-            } else {
-                preview_top = content_top + available + 1u64
-            }
-        } else if inner_width >= 20u64 {
-            preview_cols = std.num.min(inner_width - 10u64, force_minimum(portion(fraction, inner_width), inner_width / 2u64))
-            preview_rows = total_content
-            list_cols = inner_width - preview_cols - 1u64
-            if position != "left" { preview_left = left + frame + list_cols + 1u64 }
-        }
-    }
-    let has_input = !config.no_input && available >= 2u64
-    let has_info = config.info != "hidden" && !config.info.starts_with("inline") && available >= 3u64
-    let input_rows = if has_input { 1u64 } else { 0u64 }
-    let info_rows = if has_info { 1u64 } else { 0u64 }
-    let header_rows = std.num.min(header.len(), available - input_rows - info_rows - 1u64)
-    let footer_rows = std.num.min(footer.len(), available - input_rows - info_rows - header_rows - 1u64)
-    let list_extent = available - input_rows - info_rows - header_rows - footer_rows
-    let list_step = std.num.min(config.gap, list_extent - 1u64) + 1u64
-    let list_rows = 1u64 + (list_extent - 1u64) / list_step
+    let outer = Edges { top: std.num.min(top, rows / 4u64), right: std.num.min(right, cols / 4u64),
+        bottom: std.num.min(bottom, rows / 4u64), left: std.num.min(left, cols / 4u64) }
+    let shell = panel(inset_rect(Rect { rows, cols }, outer), Section { name: "outer", kind: config.border.clone() }, config)
+    let area = body(shell)
+    let (pt, pr, pb, pl) = insets(config.padding, area.rows, area.cols)
+    let padding = Edges { top: std.num.min(pt, area.rows / 4u64), right: std.num.min(pr, area.cols / 4u64),
+        bottom: std.num.min(pb, area.rows / 4u64), left: std.num.min(pl, area.cols / 4u64) }
+    area = inset_rect(area, padding)
+    let content = area
+    let panes = Vec.new<Panel>()
+    panes.push(move shell)
+
     let reverse = config.layout == "reverse" || config.layout == "reverse-list" || config.reverse
     let top_prompt = config.layout == "reverse" || (config.layout != "reverse-list" && config.reverse)
-    let prompt_row = rows
-    let info_row = rows
-    let header_top = list_start
-    let footer_top = list_start
-    let list_top = list_start
-    if top_prompt {
-        let leading_header = if config.header_first { header_rows } else { 0u64 }
-        if has_input { prompt_row = list_start + leading_header }
-        if has_info { info_row = list_start + leading_header + input_rows }
-        if !config.header_first { header_top = list_start + input_rows + info_rows }
-        list_top = list_start + header_rows + input_rows + info_rows
-        footer_top = list_top + list_extent
-    } else if config.layout == "reverse-list" {
-        list_top = list_start + header_rows
-        footer_top = list_top + list_extent
-        if has_info { info_row = list_start + available - input_rows - 1u64 }
-        if has_input { prompt_row = list_start + available - 1u64 }
-    } else {
-        list_top = list_start + footer_rows
-        let header_after_prompt = if config.header_first { header_rows } else { 0u64 }
-        if has_input { prompt_row = list_start + available - header_after_prompt - 1u64 }
-        if has_info { info_row = list_start + available - header_after_prompt - input_rows - 1u64 }
-        header_top = if config.header_first { list_start + available - header_rows } else { list_top + list_extent }
+    let preview = preview_layout(config.preview_window, area, config)
+    let preview_area = Rect {}
+    let preview_next = 0u64
+    if state.preview_visible && (!config.preview.is_empty() || state.preview_override.is_some()) {
+        if preview.position == "next" && area.rows >= 4u64 {
+            preview_next = std.num.min(portion(preview.size, area.rows), area.rows - 3u64)
+        } else if preview.position != "next" {
+            let rect = split_preview(mut area, preview)
+            if rect.rows > 0 && rect.cols > 0 {
+                let kind = if preview.border == "line" && preview.position == "left" { "right" }
+                    else if preview.border == "line" && preview.position == "right" { "left" }
+                    else { preview.border.clone() }
+                let pane = panel(rect, Section { name: "preview", kind, line_at_bottom: preview.position == "up" }, config)
+                preview_area = body(pane)
+                panes.push(move pane)
+            }
+        }
     }
-    let list_left = if position == "left" && preview_cols > 0u64 && preview_rows == total_content { left + frame + preview_cols + 1u64 } else { left + frame }
+    let input = Section { name: "input", kind: section_border(config.input_border, "none", config), line_at_bottom: top_prompt }
+    let list = Section { name: "list", kind: section_border(config.list_border, "none", config) }
+    let fixed_header = Section { name: "header", kind: section_border(config.header_border, "none", config), line_at_bottom: reverse }
+    let input_headers = Section { name: "header-lines", kind: config.header_lines_border.clone(), line_at_bottom: reverse }
+    let fixed_footer = Section { name: "footer", kind: section_border(config.footer_border, "line", config), line_at_bottom: !reverse }
+    let active = !config.no_input && area.rows >= 2u64
+    let has_info = active && config.info != "hidden" && !config.info.starts_with("inline") && area.rows >= 3u64
+    let sought_input = (if active { 1u64 } else { 0u64 }) + if has_info { 1u64 } else { 0u64 }
+    let list_edges = frame_edges(list.kind, config)
+    let list_minimum = std.num.min(area.rows, 1u64 + list_edges.top + list_edges.bottom)
+    let available = area.rows - list_minimum
+    let input_height = desired_height(input, sought_input, area.cols, available, config)
+    available -= input_height
+    let preview_next = std.num.min(preview_next, available)
+    available -= preview_next
+    let header_count = if state.header_visible { header.len() } else { 0u64 }
+    let fixed_count = if config.header_lines_border.is_empty() { header_count }
+        else if config.header.is_empty() { 0u64 }
+        else { std.num.min(config.header.lines().len(), header_count) }
+    let header_height = desired_height(fixed_header, fixed_count, area.cols, available, config)
+    available -= header_height
+    let lines_height = desired_height(input_headers, header_count - fixed_count, area.cols, available, config)
+    available -= lines_height
+    let footer_height = desired_height(fixed_footer, footer.len(), area.cols, available, config)
+    available -= footer_height
+    let list_height = available + list_minimum
+    let input_area = Rect {}
+    let fixed_area = Rect {}
+    let header_area = Rect {}
+    let footer_area = Rect {}
+    let list_area = Rect {}
+    let next = Section { name: "preview", kind: preview.border.clone(), line_at_bottom: !top_prompt }
+    if top_prompt {
+        if config.header_first { fixed_area = add_section(mut panes, mut area, fixed_header, header_height, config) }
+        input_area = add_section(mut panes, mut area, input, input_height, config)
+        if preview_next > 0 { preview_area = add_section(mut panes, mut area, next, preview_next, config) }
+        if !config.header_first { fixed_area = add_section(mut panes, mut area, fixed_header, header_height, config) }
+        header_area = add_section(mut panes, mut area, input_headers, lines_height, config)
+        list_area = add_section(mut panes, mut area, list, list_height, config)
+        footer_area = add_section(mut panes, mut area, fixed_footer, footer_height, config)
+    } else if config.layout == "reverse-list" {
+        fixed_area = add_section(mut panes, mut area, fixed_header, header_height, config)
+        header_area = add_section(mut panes, mut area, input_headers, lines_height, config)
+        list_area = add_section(mut panes, mut area, list, list_height, config)
+        footer_area = add_section(mut panes, mut area, fixed_footer, footer_height, config)
+        if preview_next > 0 { preview_area = add_section(mut panes, mut area, next, preview_next, config) }
+        input_area = add_section(mut panes, mut area, input, input_height, config)
+    } else {
+        footer_area = add_section(mut panes, mut area, fixed_footer, footer_height, config)
+        list_area = add_section(mut panes, mut area, list, list_height, config)
+        header_area = add_section(mut panes, mut area, input_headers, lines_height, config)
+        if !config.header_first { fixed_area = add_section(mut panes, mut area, fixed_header, header_height, config) }
+        if preview_next > 0 { preview_area = add_section(mut panes, mut area, next, preview_next, config) }
+        input_area = add_section(mut panes, mut area, input, input_height, config)
+        if config.header_first { fixed_area = add_section(mut panes, mut area, fixed_header, header_height, config) }
+    }
+    attach_inline_sections(mut panes, mut fixed_area, mut header_area, mut footer_area, config)
+    let list_extent = list_area.rows
+    let list_step = std.num.min(config.gap, std.num.max(1u64, list_extent) - 1u64) + 1u64
+    let list_rows = 1u64 + (list_extent - 1u64) / list_step
+    let prompt_row = if !active || input_area.rows == 0 { rows }
+        else if top_prompt { input_area.top } else { input_area.top + input_area.rows - 1u64 }
+    let actual_info = has_info && input_area.rows > (if active { 1u64 } else { 0u64 })
+    let info_row = if !actual_info { rows } else if active && top_prompt { prompt_row + 1u64 } else { input_area.top }
     Geometry {
-        rows, cols, content_top, total_content, list_top, list_rows, list_extent, list_step, list_cols, preview_top, preview_rows, preview_left, preview_cols,
-        left: list_left, width, header_top, header_rows, footer_top, footer_rows, prompt_row, info_row, has_info, border, reverse
+        rows, content, list_top: list_area.top, list_rows, list_extent, list_step, list_cols: list_area.cols,
+        preview_top: preview_area.top, preview_rows: preview_area.rows, preview_left: preview_area.left, preview_cols: preview_area.cols,
+        left: list_area.left, fixed_area, header_area, fixed_count, footer_area, input_area, prompt_row, info_row,
+        has_info: actual_info, panes, preview, reverse,
     }
 }
 
+priv fn display_width(text: str, config: b4b.options.Config) -> u64 {
+    b4b.display_width.measure(text, config.ambidouble)
+}
+
 // Candidate strings come from arbitrary streams. Only insert printable text into a frame.
-priv fn clipped(text: str, columns: u64, keep_right: bool) -> str {
+priv fn clipped(text: str, columns: u64, keep_right: bool, config: b4b.options.Config) -> str {
     let clean = ""
     for c in text.chars() {
         if c == 9u32 { clean.push("    ") }
         else if c == 10u32 || c == 13u32 { clean.push(" ") }
         else if c >= 32u32 && !(c >= 127u32 && c <= 159u32) { std.text.push_char(mut clean, c) }
     }
-    if clean.str_width() <= columns { return clean }
+    if display_width(clean, config) <= columns { return clean }
     let start = 0u64
     let end = clean.len()
     let cells = 0u64
@@ -270,7 +712,7 @@ priv fn clipped(text: str, columns: u64, keep_right: bool) -> str {
         start = end
         while start > 0u64 {
             let next = clean.prev_grapheme(start)
-            let width = clean.str_width_range(next, start)
+            let width = b4b.display_width.range(clean, next, start, config.ambidouble)
             if cells + width > columns { break }
             start = next
             cells = cells + width
@@ -279,7 +721,7 @@ priv fn clipped(text: str, columns: u64, keep_right: bool) -> str {
         end = 0u64
         while end < clean.len() {
             let next = clean.next_grapheme(end)
-            let width = clean.str_width_range(end, next)
+            let width = b4b.display_width.range(clean, end, next, config.ambidouble)
             if cells + width > columns { break }
             end = next
             cells = cells + width
@@ -314,12 +756,32 @@ priv fn painted(config: b4b.options.Config, element: str, text: str) -> str {
     if style.is_empty() { text.clone() } else { "${style}${text}${RESET}" }
 }
 
-priv fn repeated(symbol: str, columns: u64) -> str {
-    let width = symbol.str_width()
+priv fn repeated(symbol: str, columns: u64, config: b4b.options.Config) -> str {
+    let width = display_width(symbol, config)
     let out = ""
     if width > 0 {
         for _ in 0..columns / width { out.push(symbol) }
         for _ in 0..columns % width { out.push(" ") }
+    }
+    out
+}
+
+priv fn expand_tabs(text: str, tabstop: u64, columns: u64, config: b4b.options.Config) -> str {
+    if !text.contains("\t") { return text.clone() }
+    let out = ""
+    let cells = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        if text.byte(at) == 9u8 {
+            let fill = tabstop - cells % tabstop
+            out.push(repeated(" ", std.num.min(columns + 1u64, fill), config))
+            cells = 0u64
+        } else {
+            out.push(text[at..next])
+            cells = (cells + b4b.display_width.range(text, at, next, config.ambidouble)) % tabstop
+        }
+        at = next
     }
     out
 }
@@ -337,182 +799,678 @@ priv fn frame_chars(kind: str, unicode: bool) -> (str, str, str, str, str, str) 
     }
 }
 
-priv fn draw_border(mut frame: str, shape: Geometry, config: b4b.options.Config, inline: bool) {
-    let (_, _, _, margin_left) = insets(config.margin, shape.rows, shape.cols)
-    let (_, _, _, pad_left) = insets(config.padding, shape.rows, shape.cols)
-    let left = std.num.min(margin_left + pad_left, shape.cols / 4u64)
-    let kind = border_kind(config)
-    let (h, v, tl, tr, bl, br) = frame_chars(kind, !config.no_unicode)
-    let top = shape.content_top - 1u64
-    let bottom = shape.content_top + shape.total_content
-    let inner = repeated(h, shape.width - 2u64)
-    let top_edge = kind != "vertical" && kind != "bottom" && kind != "left" && kind != "right"
-    let bottom_edge = kind != "vertical" && kind != "top" && kind != "left" && kind != "right" && kind != "line"
-    let left_edge = kind != "horizontal" && kind != "top" && kind != "bottom" && kind != "right" && kind != "line"
-    let right_edge = kind != "horizontal" && kind != "top" && kind != "bottom" && kind != "left" && kind != "line"
-    if top_edge {
-        let bar = if left_edge && right_edge { "${tl}${inner}${tr}" } else { repeated(h, shape.width) }
-        put(mut frame, top, left, painted(config, "border", bar), inline)
+priv fn panel_label(name: str, config: b4b.options.Config) -> (str, i64, bool) {
+    match name {
+        "outer" => (config.border_label.clone(), config.border_label_column, config.border_label_bottom),
+        "list" => (config.list_label.clone(), config.list_label_column, config.list_label_bottom),
+        "input" => (config.input_label.clone(), config.input_label_column, config.input_label_bottom),
+        "preview" => (config.preview_label.clone(), config.preview_label_column, config.preview_label_bottom),
+        "header" => (config.header_label.clone(), config.header_label_column, config.header_label_bottom),
+        "footer" => (config.footer_label.clone(), config.footer_label_column, config.footer_label_bottom),
+        _ => ("", 0i64, false),
     }
-    if bottom_edge {
-        let bar = if left_edge && right_edge { "${bl}${inner}${br}" } else { repeated(h, shape.width) }
-        put(mut frame, bottom, left, painted(config, "border", bar), inline)
+}
+
+priv fn draw_panel(mut frame: str, pane: Panel, config: b4b.options.Config, inline: bool) {
+    let rect = pane.rect
+    let edges = pane.edges
+    if edges.top + edges.bottom + edges.left + edges.right == 0 { return }
+    let (h, v, tl, tr, bl, br) = frame_chars(pane.style, !config.no_unicode)
+    let border_color = if pane.name == "outer" { "border" }
+        else if pane.name == "header-lines" { "header-border" }
+        else { "${pane.name}-border" }
+    let label_color = if pane.name == "outer" { "label" } else { "${pane.name}-label" }
+    let left = rect.left
+    let top = rect.top
+    let bottom = top + rect.rows - 1u64
+    let right = left + rect.cols - edges.right
+    let inside = repeated(h, rect.cols - edges.left - edges.right, config)
+    if edges.top > 0 {
+        let bar = "${if edges.left > 0 { tl } else { "" }}${inside}${if edges.right > 0 { tr } else { "" }}"
+        put(mut frame, top, left, painted(config, border_color, bar), inline)
     }
-    if left_edge || right_edge {
-        let side = painted(config, "border", v)
-        for row in shape.content_top..bottom {
-            if left_edge { put(mut frame, row, left, side, inline) }
-            if right_edge { put(mut frame, row, left + shape.width - 1u64, side, inline) }
+    if edges.bottom > 0 {
+        let bar = "${if edges.left > 0 { bl } else { "" }}${inside}${if edges.right > 0 { br } else { "" }}"
+        put(mut frame, bottom, left, painted(config, border_color, bar), inline)
+    }
+    if edges.left > 0 || edges.right > 0 {
+        let side = painted(config, border_color, v)
+        for row in top + edges.top..top + rect.rows - edges.bottom {
+            if edges.left > 0 { put(mut frame, row, left, side, inline) }
+            if edges.right > 0 { put(mut frame, row, right, side, inline) }
         }
     }
-    if !config.border_label.is_empty() && (if config.border_label_bottom { bottom_edge } else { top_edge }) {
-        let label = clipped(config.border_label, shape.width - 4u64, false)
-        let room = shape.width - label.str_width()
-        let pos = config.border_label_column
-        let column = if pos == 0 { room / 2 } else if pos > 0 {
-            std.num.min(pos.to_u64(), room - 1u64)
-        } else {
-            let right = std.num.min((-(pos + 1)).to_u64() + 1u64, room - 1u64)
-            room - right
-        }
-        let row = if config.border_label_bottom { bottom } else { top }
-        put(mut frame, row, left + column, painted(config, "label", label), inline)
+    let (name, position, at_bottom) = panel_label(pane.name, config)
+    if name.is_empty() || rect.cols < 4 { return }
+    if edges.top == 0 && edges.bottom == 0 { return }
+    let use_bottom = if at_bottom { edges.bottom > 0 } else { edges.top == 0 }
+    let label_inset = if config.ambidouble && !config.no_unicode { 2u64 } else { 1u64 }
+    let room = rect.cols - label_inset * 2u64
+    let label = clipped(name, room, false, config)
+    let gap = room - display_width(label, config)
+    let at = if position == 0 { gap / 2u64 } else if position > 0 {
+        std.num.min(position.to_u64() - 1u64, gap)
+    } else {
+        gap - std.num.min((-(position + 1)).to_u64(), gap)
+    }
+    let row = if use_bottom { bottom } else { top }
+    put(mut frame, row, left + label_inset + at, painted(config, label_color, label), inline)
+}
+
+priv fn rich_slice(mut line: str, raw: b4b.ansi.Text, text: str, backdrop: str,
+                   marks: Vec<b4b.matcher.Region>, mark: str, from: u64) -> bool {
+    if raw.events.is_empty() || text.is_empty() || from >= raw.plain.len() || !raw.plain.is_char_boundary(from) { return false }
+    let found = raw.plain[from..raw.plain.len()].find(text) ?? raw.plain.len()
+    if found == raw.plain.len() { return false }
+    let offset = found + from
+    b4b.ansi.paint(mut line, raw, offset, offset + text.len(), backdrop, marks, mark)
+    true
+}
+
+priv fn colored_text(raw: str, style: str, columns: u64, config: b4b.options.Config) -> str {
+    let tokens = b4b.ansi.parse(raw)
+    let text = clipped(expand_tabs(tokens.plain, config.tabstop, columns, config), columns, false, config)
+    if config.no_color { return text }
+    let backdrop = color(config, style)
+    let line = backdrop.clone()
+    if !rich_slice(mut line, tokens, text, backdrop, [], "", 0u64) {
+        line.push(text)
+        if !backdrop.is_empty() { line.push(RESET) }
+    }
+    line
+}
+
+priv fn draw_text_panel(mut frame: str, area: Rect, lines: Vec<str>, from: u64, name: str,
+                        source: b4b.source.Input, config: b4b.options.Config, inline: bool) {
+    let count = std.num.min(area.rows, lines.len() - from)
+    let static_header = if config.header.is_empty() { 0u64 } else { config.header.lines().len() }
+    for row in 0..count {
+        let index = from + row
+        let raw = if name == "header" && index >= static_header && config.with_nth.is_empty() {
+            source.ansi_records.lookup(index - static_header) ?? lines[index].clone()
+        } else { lines[index].clone() }
+        put(mut frame, area.top + row, area.left, colored_text(raw, name, area.cols, config), inline)
     }
 }
 
 priv fn visible_item(text: str, room: u64, config: b4b.options.Config) -> str {
-    let plain = clipped(text, room, config.keep_right)
-    if text.str_width() <= room || config.ellipsis.is_empty() || config.no_hscroll { return plain }
-    let ellipsis = clipped(config.ellipsis, room, false)
-    let body = clipped(text, room - ellipsis.str_width(), config.keep_right)
+    let plain = clipped(text, room, config.keep_right, config)
+    if display_width(text, config) <= room || config.ellipsis.is_empty() { return plain }
+    let ellipsis = clipped(config.ellipsis, room, false, config)
+    let body = clipped(text, room - display_width(ellipsis, config), config.keep_right, config)
     if config.keep_right { "${ellipsis}${body}" } else { "${body}${ellipsis}" }
 }
 
-priv fn draw_frame(fd: i32, inline: bool, shape: Geometry, items: Vec<str>, state: State, config: b4b.options.Config,
-                   header: Vec<str>, footer: Vec<str>) -> bool needs { std.os.Libc, b4b.search.DelimiterRegex } {
-    let frame = HIDE_CURSOR.clone()
-    for row in 0u64..shape.rows {
-        put(mut frame, row, 0u64, CLEAR_LINE, inline)
+priv fn append_wrapped(mut rows: Vec<str>, clean: str, room: u64, mode: str, sign: str, limit: u64, config: b4b.options.Config) {
+    let start = 0u64
+    while start < clean.len() && rows.len() < limit {
+        let available = if start == 0 { room } else { room - display_width(sign, config) }
+        let end = start
+        let word_end = start
+        let width = 0u64
+        while end < clean.len() {
+            let next = clean.next_grapheme(end)
+            let size = b4b.display_width.range(clean, end, next, config.ambidouble)
+            if width + size > available { break }
+            if clean.byte(end) == 32 { word_end = next }
+            width += size
+            end = next
+        }
+        if end == start {
+            end = clean.next_grapheme(start)
+        } else if end < clean.len() && mode == "word" && word_end > start {
+            end = word_end
+        }
+        let part = clipped(clean[start..end], available, false, config)
+        rows.push(if start == 0 { part } else { "${sign}${part}" })
+        start = end
     }
-    if shape.border { draw_border(mut frame, shape, config, inline) }
-    for row in 0u64..shape.header_rows {
-        put(mut frame, shape.header_top + row, shape.left, painted(config, "header", clipped(header[row], shape.list_cols, false)), inline)
+}
+
+priv fn wrap_record(text: str, room: u64, config: b4b.options.Config, limit: u64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let sign = clipped(config.wrap_sign, if room > 1 { room - 1 } else { 0 }, false, config)
+    let lines: Vec<str> = if config.read0 && config.multi_line { text.split("\n") } else { [text.clone()] }
+    for line in lines {
+        if rows.len() == limit { break }
+        let clean = expand_tabs(line, config.tabstop, room, config)
+        if config.wrap.is_empty() || room < 2 || clean.is_empty() {
+            rows.push(visible_item(clean, room, config))
+            continue
+        }
+        append_wrapped(mut rows, clean, room, config.wrap, sign, limit, config)
     }
-    for row in 0u64..shape.footer_rows {
-        put(mut frame, shape.footer_top + row, shape.left, painted(config, "footer", clipped(footer[row], shape.list_cols, false)), inline)
-    }
-    let pointer_width = std.num.max(1u64, config.pointer.str_width())
-    let marker_width = if config.multi { std.num.max(1u64, config.marker.str_width()) } else { 0u64 }
-    let prefix_width = pointer_width + marker_width + 1u64
-    let scrollbar = !config.no_scrollbar && !config.scrollbar.is_empty() && state.ranked.len() > shape.list_rows
-    let list_width = shape.list_cols - if scrollbar { 1u64 } else { 0u64 }
-    let pattern = b4b.matcher.parse(state.query, b4b.matcher.MatchOptions {
-        exact: config.exact, case_mode: config.case_mode, extended: config.extended,
-        literal: config.literal, scheme: config.scheme, algorithm: config.algorithm,
-    })
-    for row in 0u64..shape.list_rows {
-        let at = state.offset + row
-        if at >= state.ranked.len() { break }
+    rows
+}
+
+priv fn list_pointer_width(config: b4b.options.Config) -> u64 {
+    std.num.max(std.num.max(1u64, display_width(config.pointer, config)), std.num.max(display_width(config.gutter, config), display_width(config.gutter_raw, config)))
+}
+
+priv fn scrollbar_glyph(config: b4b.options.Config, preview: bool) -> str {
+    if config.no_unicode && config.scrollbar == "│" { return ":" }
+    let first = config.scrollbar.next_grapheme(0u64)
+    if preview && first < config.scrollbar.len() { return config.scrollbar[first..config.scrollbar.len()].clone() }
+    config.scrollbar[0u64..first].clone()
+}
+
+priv fn scrollbar_width(config: b4b.options.Config, preview: bool, columns: u64) -> u64 {
+    if config.no_scrollbar || config.scrollbar.is_empty() { return 0u64 }
+    let width = display_width(scrollbar_glyph(config, preview), config)
+    if width >= columns { 0u64 } else { width }
+}
+
+priv fn list_scrollbar(shape: Geometry, count: u64, config: b4b.options.Config) -> u64 {
+    if count <= shape.list_rows { return 0u64 }
+    scrollbar_width(config, false, shape.list_cols)
+}
+
+priv fn keep_wrapped_focus(mut state: State, shape: Geometry, items: Vec<str>, config: b4b.options.Config) {
+    if (config.wrap.is_empty() && !(config.read0 && config.multi_line)) || state.ranked.is_empty() { return }
+    let pointer = list_pointer_width(config)
+    let marker = if config.multi { std.num.max(1u64, display_width(config.marker, config)) } else { 0u64 }
+    let used = pointer + marker + 1u64 + list_scrollbar(shape, state.ranked.len(), config)
+    let room = shape.list_cols - std.num.min(used, shape.list_cols)
+    let occupied = 0u64
+    let earliest = state.focus
+    let at = state.focus
+    loop {
         let index = state.ranked[at]
-        let physical = row * shape.list_step
-        let target = if shape.reverse { shape.list_top + physical } else { shape.list_top + shape.list_extent - 1u64 - physical }
-        let active = at == state.focus
-        let line = ""
-        let dim = config.raw && !state.raw_matches.contains(index)
-        let base = color(config, if active { "current-bg" } else { "list-bg" })
-        if active { line.push(painted(config, "pointer", clipped(config.pointer, pointer_width, false))) }
-        else { for _ in 0u64..pointer_width { line.push(" ") } }
-        if config.multi {
-            if state.selected.contains(index) { line.push(painted(config, "marker", clipped(config.marker, marker_width, false))) }
-            else { for _ in 0u64..marker_width { line.push(" ") } }
-        }
-        line.push(" ")
-        let room = if list_width > prefix_width { list_width - prefix_width } else { 0u64 }
-        let shown = b4b.search.display(items[index], index, config)
-        let text = visible_item(shown, room, config)
-        line.push(base)
-        let emphasis = if active && base.is_empty() && !config.no_color { "\x1b[7m" } else { "" }
-        let fg = color(config, if active { "current-fg" } else if dim { "nomatch" } else { "list-fg" })
-        line.push(emphasis)
-        line.push(fg)
-        if dim && !config.no_color { line.push("\x1b[2m") }
-        let show_match = !config.no_color && !config.disabled && !dim && config.nth.is_empty() && text == shown && !state.query.is_empty()
-        if show_match && b4b.matcher.evaluate(pattern, text) is .Some(span) && span.start < span.end {
-            let mark = color(config, if active { "current-hl" } else { "hl" })
-            line.push(text[0..span.start])
-            line.push(if mark.is_empty() && !config.no_bold { "\x1b[1m" } else { mark })
-            line.push(text[span.start..span.end])
-            line.push(RESET)
-            line.push(base)
-            line.push(emphasis)
-            line.push(fg)
-            line.push(text[span.end..text.len()])
+        let text = b4b.search.display(items[index], index, config)
+        let height = wrap_record(text, room, config, shape.list_extent).len()
+        let gap = if at == state.focus { 0u64 } else { shape.list_step - 1u64 }
+        if occupied + height + gap > shape.list_extent { break }
+        occupied += height + gap
+        earliest = at
+        if at == state.offset { break }
+        at -= 1u64
+    }
+    state.offset = earliest
+}
+
+priv fn preview_rows(text: str, shape: Geometry, config: b4b.options.Config, width: u64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let sign = clipped(config.preview_wrap_sign, if width > 1u64 { width - 1u64 } else { 0u64 }, false, config)
+    let active = ""
+    for line in text.lines() {
+        let raw = "${active}${line}"
+        let style = b4b.ansi.parse(line)
+        active = b4b.ansi.carry(active, style.events)
+        if shape.preview.wrap.is_empty() || width < 2u64 || style.plain.is_empty() || !b4b.ansi.graphics(line).is_empty() {
+            rows.push(move raw)
         } else {
-            line.push(text)
-        }
-        if config.highlight_line && active && text.str_width() < room {
-            line.push(repeated(" ", room - text.str_width()))
-        }
-        if !config.no_color { line.push(RESET) }
-        put(mut frame, target, shape.left, line, inline)
-        if shape.list_step > 1 && at + 1 < state.ranked.len() && row + 1 < shape.list_rows && !config.gap_line.is_empty() {
-            let gap = clipped(config.gap_line, list_width, false)
-            let text = painted(config, "gap-line", repeated(gap, list_width))
-            for offset in 1..shape.list_step {
-                let gap_row = if shape.reverse { target + offset } else { target - offset }
-                put(mut frame, gap_row, shape.left, text, inline)
+            let clean = expand_tabs(style.plain, config.tabstop, width, config)
+            let parts = Vec.new<str>()
+            append_wrapped(mut parts, clean, width, shape.preview.wrap, sign, clean.len(), config)
+            let tokens = b4b.ansi.parse(raw)
+            let from = 0u64
+            for index in 0..parts.len() {
+                let part = parts[index]
+                let prefix = if index > 0u64 && part.starts_with(sign) { sign.len() } else { 0u64 }
+                let segment = part[prefix..part.len()]
+                let painted = part[0u64..prefix].clone()
+                if !config.no_color && rich_slice(mut painted, tokens, segment, "", [], "", from) {
+                    let offset = tokens.plain[from..tokens.plain.len()].find(segment) ?? 0u64
+                    from += offset + segment.len()
+                    rows.push(move painted)
+                } else {
+                    rows.push(part.clone())
+                }
             }
         }
     }
-    if scrollbar {
+    rows
+}
+
+priv fn preview_offset(spec: str, items: Vec<str>, state: State, config: b4b.options.Config,
+                       window_rows: u64) -> u64 {
+    if spec.is_empty() { return 0u64 }
+    let fields = spec.split("/")
+    let base = fields[0]
+    let divide = if fields.len() > 1u64 { std.num.parse_u64(fields[1]) ?? 0u64 } else { 0u64 }
+    let point = 0i64
+    let start = 0u64
+    if base.starts_with("{") {
+        let end = base.find("}") ?? base.len()
+        if end < base.len() && state.focus < state.ranked.len() {
+            let row = items[state.ranked[state.focus]]
+            let value = b4b.search.project(row, base[1u64..end], config.delimiter)
+            point = std.num.parse_i64(value.trim()) ?? 0i64
+            start = end + 1u64
+        }
+    }
+    let from = start
+    while start < base.len() {
+        start += 1u64
+        if start == base.len() || base.byte(start) == 43u8 || base.byte(start) == 45u8 {
+            let part = base[from..start].clone()
+            let value = std.num.parse_i64(if part.starts_with("+") { part[1u64..part.len()].clone() } else { part.clone() }) ?? 0i64
+            let cap = std.i64.MAX / 2i64
+            let value = std.num.min(cap, std.num.max(-cap, value))
+            point = std.num.min(cap, std.num.max(-cap, point)) + value
+            from = start
+        }
+    }
+    if point < 1i64 { return 0u64 }
+    let adjust = if divide > 0u64 { (window_rows / divide).to_i64() } else { 0i64 }
+    std.num.max(0i64, point - 1i64 - adjust).to_u64()
+}
+
+priv fn draw_preview(mut frame: str, shape: Geometry, items: Vec<str>, state: State,
+                     config: b4b.options.Config, inline: bool) {
+    if shape.preview_rows == 0 || shape.preview_cols == 0 { return }
+    let preview = preview_rows(state.preview_text, shape, config, shape.preview_cols)
+    let scrollbar = if preview.len() > shape.preview_rows { scrollbar_width(config, true, shape.preview_cols) } else { 0u64 }
+    let content_width = shape.preview_cols - scrollbar
+    if scrollbar > 0u64 && !shape.preview.wrap.is_empty() {
+        preview = preview_rows(state.preview_text, shape, config, content_width)
+    }
+    let header = std.num.min(shape.preview.header, std.num.min(shape.preview_rows, preview.len()))
+    let body = shape.preview_rows - header
+    let total = preview.len() - header
+    let max_scroll = total - std.num.min(total, body)
+    let initial = preview_offset(shape.preview.offset, items, state, config, body)
+    let requested = if state.preview_manual_scroll { state.preview_scroll }
+        else if shape.preview.follow { max_scroll } else { initial }
+    let scroll = if shape.preview.cycle && total > 0u64 { requested % total } else { std.num.min(requested, max_scroll) }
+    for row in 0..shape.preview_rows {
+        let at = if row < header { row } else { scroll + row }
+        if at >= preview.len() { break }
+        let raw = preview[at]
+        let top = shape.preview_top + row
+        put(mut frame, top, shape.preview_left, colored_text(raw, "preview-fg", content_width, config), inline)
+        for image in b4b.ansi.graphics(raw) {
+            let before = b4b.ansi.parse(raw[0u64..image.offset])
+            let column = display_width(expand_tabs(before.plain, config.tabstop, shape.preview_cols, config), config)
+            if column < shape.preview_cols {
+                put(mut frame, top, shape.preview_left + column, image.sequence, inline)
+            }
+        }
+    }
+    if scrollbar > 0u64 && body > 0u64 && max_scroll > 0u64 {
+        let thumb = scrollbar_glyph(config, true)
+        let length = std.num.max(1u64, body * body / total)
+        let first = header + (body - length) * std.num.min(scroll, max_scroll) / max_scroll
+        for row in first..first + length {
+            put(mut frame, shape.preview_top + row, shape.preview_left + content_width,
+                painted(config, "preview-scrollbar", thumb), inline)
+        }
+    }
+    if shape.preview.info && max_scroll > 0u64 {
+        let info = "${scroll + 1u64}/${total}"
+        let width = display_width(info, config)
+        if width < content_width {
+            put(mut frame, shape.preview_top, shape.preview_left + content_width - width,
+                painted(config, "preview-scrollbar", info), inline)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Fragment {
+    start: u64,
+    end: u64,
+    destination: u64,
+}
+
+priv struct VisibleText {
+    text: str,
+    fragments: Vec<Fragment> = [],
+}
+
+priv fn visible_fragment(text: str, start: u64, length: u64, destination: u64) -> Fragment {
+    let end = std.num.min(text.len(), start + length)
+    Fragment { start, end, destination }
+}
+
+priv fn remap_highlights(spans: Vec<b4b.matcher.Region>, fragments: [Fragment]) -> Vec<b4b.matcher.Region> {
+    let output = Vec.new<b4b.matcher.Region>()
+    for fragment in fragments {
+        for span in spans {
+            let overlap_start = std.num.max(fragment.start, span.start)
+            let overlap_end = std.num.min(fragment.end, span.end)
+            if overlap_start < overlap_end {
+                output.push(b4b.matcher.Region {
+                    start: fragment.destination + overlap_start - fragment.start,
+                    end: fragment.destination + overlap_end - fragment.start,
+                })
+            }
+        }
+    }
+    output
+}
+
+priv fn plain_highlights(mut line: str, text: str, marks: Vec<b4b.matcher.Region>, mark: str, backdrop: str) {
+    let from = 0u64
+    for segment in marks {
+        line.push(text[from..segment.start])
+        line.push(mark)
+        line.push(text[segment.start..segment.end])
+        if !mark.is_empty() {
+            line.push(RESET)
+            line.push(backdrop)
+        }
+        from = segment.end
+    }
+    line.push(text[from..text.len()])
+}
+
+priv fn field_width(text: str, width: u64, keep_right: bool, config: b4b.options.Config) -> str {
+    if text.is_empty() || width == 0 { return "" }
+    clipped(text, width, keep_right, config)
+}
+
+priv fn horizontal_item(text: str, room: u64, config: b4b.options.Config, span: Option<b4b.matcher.Match>,
+                        empty_query: bool) -> VisibleText {
+    let expanded = expand_tabs(text, config.tabstop, room, config)
+    let clean = clipped(expanded, display_width(expanded, config), false, config)
+    let valid_span = if clean == text { span } else { Option<b4b.matcher.Match>.None }
+    if display_width(clean, config) <= room {
+        let fragments: Vec<Fragment> = if clean == text { [visible_fragment(text, 0u64, text.len(), 0u64)] } else { [] }
+        return VisibleText { text: clean, fragments }
+    }
+    let (left, middle, right) = b4b.search.freeze_fields(clean, config.delimiter, config.freeze_left, config.freeze_right)
+    let frozen_left = field_width(left, room, false, config)
+    let frozen_right = field_width(right, room - display_width(frozen_left, config), true, config)
+    let available = room - display_width(frozen_left, config) - display_width(frozen_right, config)
+    let ellipsis = clipped(config.ellipsis, available, false, config)
+    let ellipsis_width = display_width(ellipsis, config)
+    let middle_width = display_width(middle, config)
+    let gap = left.len()
+    let start = 0u64
+    let end = middle.len()
+    let last_mark = if valid_span is .Some(found) { std.num.min(gap + end, std.num.max(found.end, gap)) - gap } else { 0u64 }
+    let keep_right = empty_query && config.keep_right && !config.no_hscroll
+    if middle_width > available && available > 0u64 {
+        let wanted_end = std.num.min(middle_width, b4b.display_width.range(middle, 0u64, last_mark, config.ambidouble) + std.num.min(config.hscroll_off, middle_width))
+        if !config.no_hscroll && (keep_right || (last_mark > 0 && wanted_end > available)) {
+            let exact_end = if keep_right { middle_width } else { wanted_end }
+            let reserve = if exact_end < middle_width { ellipsis_width * 2u64 } else { ellipsis_width }
+            let body_width = available - std.num.min(available, reserve)
+            let wanted_start = exact_end - std.num.min(exact_end, body_width)
+            let column = 0u64
+            while start < middle.len() && column < wanted_start {
+                let next = middle.next_grapheme(start)
+                column += b4b.display_width.range(middle, start, next, config.ambidouble)
+                start = next
+            }
+            if start == middle.len() { start = middle.prev_grapheme(start) }
+        }
+        let left_ink = if start > 0 { ellipsis_width } else { 0u64 }
+        let allowance = available - left_ink
+        let remaining = b4b.display_width.range(middle, start, middle.len(), config.ambidouble)
+        let columns = if remaining > allowance { allowance - std.num.min(allowance, ellipsis_width) } else { allowance }
+        end = start
+        let width = 0u64
+        while end < middle.len() {
+            let next = middle.next_grapheme(end)
+            let size = b4b.display_width.range(middle, end, next, config.ambidouble)
+            if width + size > columns { break }
+            width += size
+            end = next
+        }
+    } else if available == 0u64 {
+        end = 0u64
+    }
+    let leader = if start > 0u64 { ellipsis.clone() } else { "" }
+    let trailer = if available > 0u64 && end < middle.len() && display_width(leader, config) + ellipsis_width <= available {
+        ellipsis.clone()
+    } else { "" }
+    let shown = "${frozen_left}${leader}${middle[start..end]}${trailer}${frozen_right}"
+    let fragments: Vec<Fragment> = if clean == text {
+        [
+            visible_fragment(text, 0u64, frozen_left.len(), 0u64),
+            visible_fragment(text, gap + start, end - start, frozen_left.len() + leader.len()),
+            visible_fragment(text, text.len() - frozen_right.len(), frozen_right.len(), shown.len() - frozen_right.len()),
+        ]
+    } else { [] }
+    VisibleText { text: shown, fragments }
+}
+
+priv fn paint_fragments(mut line: str, raw: b4b.ansi.Text, text: str, fragments: [Fragment],
+                        marks: Vec<b4b.matcher.Region>, mark: str, backdrop: str) -> bool {
+    if raw.events.is_empty() || fragments.is_empty() { return false }
+    let at = 0u64
+    for fragment in fragments {
+        if fragment.end <= fragment.start { continue }
+        let visible_end = fragment.destination + fragment.end - fragment.start
+        let parts = remap_highlights(marks, [Fragment { start: fragment.destination, end: visible_end, destination: 0u64 }])
+        line.push(text[at..fragment.destination])
+        b4b.ansi.paint(mut line, raw, fragment.start, fragment.end, backdrop, parts, mark)
+        line.push(backdrop)
+        at = visible_end
+    }
+    line.push(text[at..text.len()])
+    true
+}
+
+priv fn wrapped_fragments(shown: str, text: str, from: u64, config: b4b.options.Config) -> Vec<Fragment> {
+    let tail = shown[from..shown.len()]
+    let direct = tail.find(text) ?? tail.len()
+    if direct < tail.len() { return [visible_fragment(shown, from + direct, text.len(), 0u64)] }
+    let sign = config.wrap_sign
+    if !sign.is_empty() && text.starts_with(sign) {
+        let content = text[sign.len()..text.len()]
+        let offset = tail.find(content) ?? tail.len()
+        if offset < tail.len() { return [visible_fragment(shown, from + offset, content.len(), sign.len())] }
+    }
+    []
+}
+
+priv fn marker_text(config: b4b.options.Config, part: u64, parts: u64) -> str {
+    if parts <= 1u64 || config.marker_multi_line.is_empty() { return config.marker.clone() }
+    let group = config.marker_multi_line
+    let middle = group.next_grapheme(0u64)
+    let bottom = if middle < group.len() { group.next_grapheme(middle) } else { middle }
+    if part == 0 { return group[0u64..middle].clone() }
+    if part + 1u64 == parts && bottom < group.len() {
+        return group[bottom..group.next_grapheme(bottom)].clone()
+    }
+    if middle < bottom { return group[middle..bottom].clone() }
+    config.marker.clone()
+}
+
+priv fn draw_jump_labels(mut frame: str, shape: Geometry, hits: Vec<Option<u64>>, labels: str,
+                        width: u64, config: b4b.options.Config, inline: bool) {
+    let at = 0u64
+    let previous: Option<u64> = .None
+    for row in 0..hits.len() {
+        let hit = hits[row]
+        if hit == previous { continue }
+        previous = hit
+        if hit.is_none() { continue }
+        if at >= labels.len() { break }
+        let end = labels.next_grapheme(at)
+        let label = clipped(labels[at..end], width, false, config)
+        put(mut frame, shape.list_top + row, shape.left, painted(config, "jump", label), inline)
+        at = end
+    }
+}
+
+
+priv fn draw_frame(tty: Terminal, inline: bool, shape: Geometry, source: b4b.source.Input, state: State, config: b4b.options.Config,
+                   header: Vec<str>, footer: Vec<str>, mut hits: Vec<Option<u64>>) -> bool
+    needs { std.os.Libc } {
+    let items = source.items
+    let frame = HIDE_CURSOR.clone()
+    let background = color(config, "bg")
+    frame.push(background)
+    for row in 0u64..shape.rows {
+        put(mut frame, row, 0u64, CLEAR_LINE, inline)
+    }
+    for pane in shape.panes { draw_panel(mut frame, pane, config, inline) }
+    draw_text_panel(mut frame, shape.fixed_area, header, 0u64, "header", source, config, inline)
+    draw_text_panel(mut frame, shape.header_area, header, shape.fixed_count, "header", source, config, inline)
+    draw_text_panel(mut frame, shape.footer_area, footer, 0u64, "footer", source, config, inline)
+    let pointer_width = list_pointer_width(config)
+    let marker_width = if config.multi { std.num.max(1u64, display_width(config.marker, config)) } else { 0u64 }
+    let prefix_width = pointer_width + marker_width + 1u64
+    let scrollbar = list_scrollbar(shape, state.ranked.len(), config)
+    let list_width = shape.list_cols - scrollbar
+    let search = state.search_query ?? state.query.clone()
+    let pattern = b4b.matcher.parse(search, b4b.matcher.MatchOptions {
+        exact: config.exact, case_mode: config.case_mode, extended: config.extended,
+        literal: config.literal, scheme: config.scheme, algorithm: config.algorithm,
+    })
+    hits.clear()
+    for _ in 0..shape.list_extent { hits.push(.None) }
+    let physical = 0u64
+    for at in state.offset..state.ranked.len() {
+        if physical >= shape.list_extent { break }
+        let index = state.ranked[at]
+        let room = if list_width > prefix_width { list_width - prefix_width } else { 0u64 }
+        let shown = b4b.search.display(items[index], index, config)
+        let dim = config.raw && !state.raw_matches.contains(index)
+        let highlight = if !search.is_empty() && !config.disabled && !dim { b4b.search.highlight(shown, config, pattern) }
+            else { Vec.new<b4b.matcher.Region>() }
+        let found = if highlight.is_empty() { Option<b4b.matcher.Match>.None }
+            else { Option<b4b.matcher.Match>.Some(b4b.matcher.Match { score: 0i64, start: highlight[0].start,
+                end: highlight[highlight.len() - 1u64].end }) }
+        let using_window = config.wrap.is_empty() && !(config.read0 && config.multi_line && shown.contains("\n"))
+        let window = if using_window { horizontal_item(shown, room, config, found, search.is_empty()) }
+            else { VisibleText { text: "" } }
+        let parts: Vec<str> = if using_window { [window.text.clone()] }
+            else { wrap_record(shown, room, config, shape.list_extent - physical) }
+        let first_row = if shape.reverse { physical } else { shape.list_extent - physical - parts.len() }
+        let active = at == state.focus
+        let raw = if config.no_color { b4b.ansi.Text { plain: "", events: [] } }
+            else { b4b.ansi.parse(source.ansi_records.lookup(index) ?? "") }
+        let source_byte = 0u64
+        let base = color(config, if active { "current-bg" } else { "list-bg" })
+        for part in 0..parts.len() {
+            let line = ""
+            let indicator = if active && part == 0 { clipped(config.pointer, pointer_width, false, config) }
+                else if dim { clipped(config.gutter_raw, pointer_width, false, config) }
+                else { clipped(config.gutter, pointer_width, false, config) }
+            let indicator_color = if active && part == 0 { "pointer" } else if dim { "gutter-raw" } else { "gutter" }
+            line.push(painted(config, indicator_color, indicator))
+            line.push(repeated(" ", pointer_width - display_width(indicator, config), config))
+            if config.multi {
+                let mark = if state.selected.contains(index) { clipped(marker_text(config, part, parts.len()), marker_width, false, config) } else { "" }
+                line.push(painted(config, "marker", mark))
+                line.push(repeated(" ", marker_width - display_width(mark, config), config))
+            }
+            line.push(" ")
+            let text = parts[part]
+            line.push(base)
+            let emphasis = if active && base.is_empty() && !config.no_color { "\x1b[7m" } else { "" }
+            let fg = color(config, if active { "current-fg" } else if dim { "nomatch" } else { "list-fg" })
+            line.push(emphasis)
+            line.push(fg)
+            if dim && !config.no_color { line.push("\x1b[2m") }
+            let wrapped = if using_window { Vec.new<Fragment>() } else { wrapped_fragments(shown, text, source_byte, config) }
+            let fragments = if using_window { window.fragments.view_of() } else { wrapped.view_of() }
+            let marks = if config.no_color { Vec.new<b4b.matcher.Region>() } else { remap_highlights(highlight, fragments) }
+            let mark_color = color(config, if active { "current-hl" } else { "hl" })
+            let mark = if mark_color.is_empty() && !config.no_bold { "\x1b[1m" } else { mark_color }
+            let backdrop = "${base}${emphasis}${fg}"
+            let drawn = raw.plain == shown && paint_fragments(mut line, raw, text, fragments, marks, mark, backdrop)
+            if !drawn && !rich_slice(mut line, raw, text, backdrop, marks, mark, source_byte) {
+                plain_highlights(mut line, text, marks, mark, backdrop)
+            }
+            if !wrapped.is_empty() { source_byte = wrapped[wrapped.len() - 1u64].end }
+            if config.highlight_line && active && display_width(text, config) < room {
+                line.push(repeated(" ", room - display_width(text, config), config))
+            }
+            if !config.no_color { line.push(RESET) }
+            let row = first_row + part
+            hits[row] = .Some(at)
+            put(mut frame, shape.list_top + row, shape.left, line, inline)
+        }
+        physical += parts.len()
+        if at + 1 < state.ranked.len() {
+            let end = std.num.min(shape.list_extent, physical + shape.list_step - 1u64)
+            if !config.gap_line.is_empty() {
+                let gap = clipped(config.gap_line, list_width, false, config)
+                let text = painted(config, "gap-line", repeated(gap, list_width, config))
+                for offset in physical..end {
+                    let row = if shape.reverse { offset } else { shape.list_extent - 1u64 - offset }
+                    put(mut frame, shape.list_top + row, shape.left, text, inline)
+                }
+            }
+            physical = end
+        }
+    }
+    if state.jump_mode { draw_jump_labels(mut frame, shape, hits, config.jump_labels, pointer_width, config, inline) }
+    if scrollbar > 0u64 {
         let extent = shape.list_extent
         let total = state.ranked.len()
         let length = std.num.max(1u64, extent * shape.list_rows / total)
-        let start = state.offset * (extent - length) / (total - shape.list_rows)
-        let thumb = if config.no_unicode && config.scrollbar == "│" { "|" } else { config.scrollbar[0..config.scrollbar.next_grapheme(0)].clone() }
+        let max_offset = total - shape.list_rows
+        let start = std.num.min(state.offset, max_offset) * (extent - length) / max_offset
+        let thumb = scrollbar_glyph(config, false)
         for offset in start..start + length {
             let row = if shape.reverse { shape.list_top + offset } else { shape.list_top + extent - 1u64 - offset }
-            put(mut frame, row, shape.left + shape.list_cols - 1u64, painted(config, "scrollbar", thumb), inline)
+            put(mut frame, row, shape.left + list_width, painted(config, "scrollbar", thumb), inline)
         }
     }
     let info = "${state.match_count}/${items.len() - std.num.min(items.len(), config.header_lines)}"
     if config.multi && !state.selected.is_empty() { info.push(" (${state.selected.len()})") }
+    if state.info_text is .Some(value) { info = value.clone() }
+    if !state.wait_actions.is_empty() { info.push(if config.no_unicode { " *" } else { " ⠋" }) }
     if shape.has_info {
-        let at = if config.info == "right" && shape.list_cols > info.str_width() { shape.left + shape.list_cols - info.str_width() } else { shape.left }
-        put(mut frame, shape.info_row, at, painted(config, "info", clipped(info, shape.list_cols, false)), inline)
-    }
-    if shape.preview_rows > 0u64 {
-        let preview = state.preview_text.lines()
-        for row in 0u64..shape.preview_rows {
-            let at = state.preview_scroll + row
-            if at >= preview.len() { break }
-            put(mut frame, shape.preview_top + row, shape.preview_left, painted(config, "preview-fg", clipped(preview[at], shape.preview_cols, false)), inline)
+        let at = if config.info == "right" && shape.input_area.cols > display_width(info, config) { shape.input_area.left + shape.input_area.cols - display_width(info, config) } else { shape.input_area.left }
+        let label = clipped(info, shape.input_area.cols, false, config)
+        let remaining = shape.input_area.cols - display_width(label, config)
+        let separator = if config.no_separator || remaining < 2u64 { "" } else {
+            let glyph = if config.separator.is_empty() { if config.no_unicode { "-" } else { "─" } } else { config.separator.clone() }
+            repeated(clipped(glyph, remaining - 1u64, false, config), remaining - 1u64, config)
         }
+        if !separator.is_empty() {
+            let column = if at == shape.input_area.left { at + display_width(label, config) + 1u64 } else { shape.input_area.left }
+            put(mut frame, shape.info_row, column, painted(config, "separator", separator), inline)
+        }
+        put(mut frame, shape.info_row, at, painted(config, "info", label), inline)
     }
+    draw_preview(mut frame, shape, items, state, config, inline)
     if shape.prompt_row < shape.rows {
-        let prompt = clipped(config.prompt, shape.list_cols / 2u64, false)
-        let width = prompt.str_width()
-        let room = shape.list_cols - width - 1u64
+        let prompt = clipped(config.prompt, shape.input_area.cols / 2u64, false, config)
+        let width = display_width(prompt, config)
+        let room = shape.input_area.cols - width - 1u64
         let start = 0u64
-        while start < state.cursor && state.query.str_width_range(start, state.cursor) > room {
+        while start < state.cursor && b4b.display_width.range(state.query, start, state.cursor, config.ambidouble) > room {
             start = state.query.next_grapheme(start)
         }
         let value = if state.query.is_empty() { config.ghost.clone() } else { state.query[start..state.query.len()].clone() }
         let line = painted(config, "prompt", prompt)
-        let value = clipped(value, room, false)
+        let value = clipped(value, room, false, config)
         line.push(painted(config, if state.query.is_empty() { "ghost" } else { "query" }, value))
-        if config.info.starts_with("inline") && width + value.str_width() + info.str_width() + 3u64 < shape.list_cols {
-            line.push("  < ")
-            line.push(painted(config, "info", info))
+        let info_mode = config.info.split(":")
+        let mode = info_mode[0]
+        let right = mode == "inline-right"
+        let columns = shape.input_area.cols
+        let prefix = if info_mode.len() > 1u64 { config.info[mode.len() + 1u64..config.info.len()].clone() }
+            else if right { "" } else { " < " }
+        let prefix = clipped(prefix, columns, false, config)
+        let stats = clipped(info, columns, false, config)
+        let inline_width = display_width(prefix, config) + display_width(stats, config)
+        let used = width + display_width(value, config)
+        let show_info = mode.starts_with("inline") && used + inline_width < columns
+        if show_info && !right {
+            line.push(prefix)
+            line.push(painted(config, "info", stats))
         }
-        put(mut frame, shape.prompt_row, shape.left, line, inline)
-        move_to(mut frame, shape.prompt_row, shape.left + width + state.query.str_width_range(start, state.cursor), inline)
+        put(mut frame, shape.prompt_row, shape.input_area.left, line, inline)
+        if show_info && right {
+            put(mut frame, shape.prompt_row, shape.input_area.left + columns - inline_width,
+                "${prefix}${painted(config, "info", stats)}", inline)
+        }
+        move_to(mut frame, shape.prompt_row, shape.input_area.left + width + b4b.display_width.range(state.query, start, state.cursor, config.ambidouble), inline)
         frame.push(SHOW_CURSOR)
     }
-    try { std.os.write_raw_all(fd, frame)?; true } catch { std.os.Errno { .. } => false }
+    if background.is_empty() { return write_terminal(tty, frame) }
+    let buffer = frame.replace(RESET, "${RESET}${background}")
+    write_terminal(tty, buffer)
 }
 
-priv fn read_byte(fd: i32, timeout_ms: i32) -> Option<u8> needs { std.os.Libc, std.sys.Clock } {
+priv fn read_byte(mut tty: Terminal, timeout_ms: i32) -> Option<u8> needs { std.os.Libc, std.sys.Clock, b4b.win_terminal.WinConsole } {
+    if std.os.target() is .Windows {
+        let .Some(console) = move tty.console else { tty.console = .None; return .None }
+        let byte = b4b.win_terminal.read_byte(mut console, timeout_ms)
+        tty.console = .Some(move console)
+        return byte
+    }
+    let fd = tty.input
     let byte = [0u8; 1]
     for attempt in 0i32..=timeout_ms / 2i32 {
         let count = try { std.os.Libc.read(fd, mut byte)? } catch {
@@ -525,6 +1483,32 @@ priv fn read_byte(fd: i32, timeout_ms: i32) -> Option<u8> needs { std.os.Libc, s
     .None
 }
 
+priv fn modified_csi(seq: str) -> Key {
+    let sep = seq.find(";") ?? seq.len()
+    if sep == seq.len() || sep + 2u64 >= seq.len() { return Key { name: "" } }
+    let end = seq.len() - 1u64
+    let modifier = std.num.parse_u64(seq[sep + 1u64..end]) ?? 0u64
+    if modifier < 2u64 || modifier > 8u64 { return Key { name: "" } }
+    let prefix = match modifier {
+        2u64 => "shift", 3u64 => "alt", 4u64 => "alt-shift", 5u64 => "ctrl",
+        6u64 => "ctrl-shift", 7u64 => "ctrl-alt", _ => "ctrl-alt-shift",
+    }
+    let base = if seq.byte(end) == 126u8 {
+        match seq[0u64..sep] {
+            "2" => "insert", "3" => "delete", "5" => "page-up", "6" => "page-down",
+            "1" | "7" => "home", "4" | "8" => "end", _ => "",
+        }
+    } else if seq.byte(end) == 117u8 && seq[0u64..sep] == "127" {
+        "backspace"
+    } else {
+        match seq.byte(end) {
+            65u8 => "up", 66u8 => "down", 67u8 => "right", 68u8 => "left",
+            72u8 => "home", 70u8 => "end", _ => "",
+        }
+    }
+    Key { name: if base.is_empty() { "" } else { "$prefix-$base" } }
+}
+
 priv fn csi_key(seq: str) -> Key {
     match seq {
         "A" | "OA" => Key { name: "up" },
@@ -534,17 +1518,10 @@ priv fn csi_key(seq: str) -> Key {
         "H" | "OH" | "1~" | "7~" => Key { name: "home" },
         "F" | "OF" | "4~" | "8~" => Key { name: "end" },
         "Z" => Key { name: "shift-tab" },
+        "2~" => Key { name: "insert" },
         "3~" => Key { name: "delete" },
         "5~" => Key { name: "page-up" },
         "6~" => Key { name: "page-down" },
-        "1;2A" => Key { name: "shift-up" },
-        "1;2B" => Key { name: "shift-down" },
-        "1;3A" => Key { name: "alt-up" },
-        "1;3B" => Key { name: "alt-down" },
-        "1;3C" => Key { name: "alt-right" },
-        "1;3D" => Key { name: "alt-left" },
-        "1;5C" => Key { name: "ctrl-right" },
-        "1;5D" => Key { name: "ctrl-left" },
         "OP" | "11~" => Key { name: "f1" },
         "OQ" | "12~" => Key { name: "f2" },
         "OR" | "13~" => Key { name: "f3" },
@@ -559,7 +1536,7 @@ priv fn csi_key(seq: str) -> Key {
         "24~" => Key { name: "f12" },
         "200~" => Key { name: "paste-start" },
         "201~" => Key { name: "paste-end" },
-        _ => mouse_key(seq),
+        _ => if seq.starts_with("<") { mouse_key(seq) } else { modified_csi(seq) },
     }
 }
 
@@ -569,11 +1546,16 @@ priv fn mouse_key(seq: str) -> Key {
         if data.len() == 3u64 {
             let button = std.num.parse_u64(data[0]) ?? 255u64
             let row = std.num.parse_u64(data[2]) ?? 0u64
+            let column = std.num.parse_u64(data[1]) ?? 0u64
             match button {
-                0u64 => return Key { name: "left-click", row },
-                2u64 => return Key { name: "right-click", row },
-                64u64 => return Key { name: "scroll-up" },
-                65u64 => return Key { name: "scroll-down" },
+                0u64 => return Key { name: "left-click", row, column },
+                2u64 => return Key { name: "right-click", row, column },
+                4u64 => return Key { name: "shift-left-click", row, column },
+                6u64 => return Key { name: "shift-right-click", row, column },
+                68u64 => return Key { name: "shift-scroll-up", row, column },
+                69u64 => return Key { name: "shift-scroll-down", row, column },
+                64u64 => return Key { name: "scroll-up", row, column },
+                65u64 => return Key { name: "scroll-down", row, column },
                 _ => (),
             }
         }
@@ -581,41 +1563,64 @@ priv fn mouse_key(seq: str) -> Key {
     Key { name: "" }
 }
 
-priv fn escape_key(fd: i32) -> Key needs { std.os.Libc, std.sys.Clock } {
-    let .Some(first) = read_byte(fd, 30i32) else { return Key { name: "esc" } }
+priv fn escape_key(mut tty: Terminal) -> Key needs { std.os.Libc, std.sys.Clock, b4b.win_terminal.WinConsole } {
+    let .Some(first) = read_byte(mut tty, 30i32) else { return Key { name: "esc" } }
     if first == 91u8 || first == 79u8 {
         let seq = ""
         if first == 79u8 { seq.push("O") }
         for _ in 0u64..32u64 {
-            let .Some(byte) = read_byte(fd, 30i32) else { break }
+            let .Some(byte) = read_byte(mut tty, 30i32) else { break }
             std.text.push_char(mut seq, std.text.Char(byte.to_u32()))
             if byte >= 64u8 && byte <= 126u8 { return csi_key(seq) }
         }
         return Key { name: "" }
     }
-    if first == 8u8 || first == 127u8 { return Key { name: "alt-backspace" } }
-    if first >= 32u8 && first <= 126u8 {
-        let name = "alt-"
-        std.text.push_char(mut name, std.text.Char(first.to_u32()))
+    if first == 127u8 { return Key { name: "alt-backspace" } }
+    if first == 8u8 && std.os.target() != .Windows { return Key { name: "ctrl-alt-backspace" } }
+    if first == 13u8 { return Key { name: "alt-enter" } }
+    if first == 32u8 { return Key { name: "alt-space" } }
+    if first >= 1u8 && first <= 26u8 {
+        let name = "ctrl-alt-"
+        std.text.push_char(mut name, std.text.Char(96u32 + first.to_u32()))
         return Key { name }
+    }
+    if first >= 32u8 && first != 127u8 {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(first)
+        let length = if first < 128u8 { 1u64 } else if first < 224u8 { 2u64 } else if first < 240u8 { 3u64 } else { 4u64 }
+        for _ in 1u64..length {
+            let .Some(byte) = read_byte(mut tty, 30i32) else { break }
+            bytes.push_byte(byte)
+        }
+        let character = bytes.to_str() ?? ""
+        if !character.is_empty() { return Key { name: "alt-$character" } }
     }
     Key { name: "esc" }
 }
 
-priv fn read_key(fd: i32) -> Key needs { std.os.Libc, std.sys.Clock } {
-    let byte = [0u8; 1]
-    let count = try { std.os.Libc.read(fd, mut byte)? } catch {
-        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { 0i64 },
+priv fn read_key(mut tty: Terminal) -> Key needs { std.os.Libc, std.sys.Clock, b4b.win_terminal.WinConsole } {
+    let byte = if std.os.target() is .Windows {
+        let .Some(value) = read_byte(mut tty, 0i32) else { return Key { name: "retry" } }
+        value
+    } else {
+        let bytes = [0u8; 1]
+        let count = try { std.os.Libc.read(tty.input, mut bytes)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { 0i64 },
+        }
+        if count < 0i64 { return Key { name: "retry" } }
+        if count == 0i64 { return Key { name: "eof" } }
+        bytes[0]
     }
-    if count < 0i64 { return Key { name: "retry" } }
-    if count == 0i64 { return Key { name: "eof" } }
-    let byte = byte[0]
     match byte {
         0u8 => return Key { name: "ctrl-space" },
         9u8 => return Key { name: "tab" },
         10u8 => return Key { name: "ctrl-j" },
         13u8 => return Key { name: "enter" },
-        27u8 => return escape_key(fd),
+        28u8 => return Key { name: "ctrl-\\" },
+        29u8 => return Key { name: "ctrl-]" },
+        30u8 => return Key { name: "ctrl-^" },
+        31u8 => return Key { name: "ctrl-/" },
+        27u8 => return escape_key(mut tty),
         127u8 => return Key { name: "backspace" },
         _ => (),
     }
@@ -629,7 +1634,7 @@ priv fn read_key(fd: i32) -> Key needs { std.os.Libc, std.sys.Clock } {
     bytes.push_byte(byte)
     let length = if byte < 128u8 { 1u64 } else if byte < 224u8 { 2u64 } else if byte < 240u8 { 3u64 } else { 4u64 }
     for _ in 1u64..length {
-        let .Some(next) = read_byte(fd, 30i32) else { break }
+        let .Some(next) = read_byte(mut tty, 30i32) else { break }
         bytes.push_byte(next)
     }
     let value = bytes.to_str() ?? ""
@@ -645,8 +1650,11 @@ priv fn default_action(key: str, reverse: bool, history: bool) -> str {
         "down" | "ctrl-j" | "scroll-down" => if reverse { "next" } else { "previous" },
         "ctrl-p" => if history { "previous-history" } else { if reverse { "previous" } else { "next" } },
         "ctrl-n" => if history { "next-history" } else { if reverse { "next" } else { "previous" } },
-        "alt-up" => "preview-up",
-        "alt-down" => "preview-down",
+        "alt-up" => "up-match",
+        "alt-down" => "down-match",
+        "shift-up" | "preview-scroll-up" => "preview-up",
+        "shift-down" | "preview-scroll-down" => "preview-down",
+        "ctrl-/" | "alt-/" => "toggle-wrap-word",
         "page-up" => if reverse { "previous-page" } else { "next-page" },
         "page-down" => if reverse { "next-page" } else { "previous-page" },
         "tab" => "toggle+down",
@@ -663,8 +1671,8 @@ priv fn default_action(key: str, reverse: bool, history: bool) -> str {
         "ctrl-f" | "right" => "forward-char",
         "ctrl-a" | "home" => "beginning-of-line",
         "ctrl-e" | "end" => "end-of-line",
-        "alt-b" | "alt-left" | "ctrl-left" => "backward-word",
-        "alt-f" | "alt-right" | "ctrl-right" => "forward-word",
+        "alt-b" | "alt-left" | "ctrl-left" | "shift-left" => "backward-word",
+        "alt-f" | "alt-right" | "ctrl-right" | "shift-right" => "forward-word",
         "alt-p" => "previous-history",
         "alt-n" => "next-history",
         "ctrl-y" => "yank",
@@ -712,6 +1720,7 @@ priv fn split_actions(text: str, delimiter: u8) -> Vec<str> {
             continue
         }
         if byte == delimiter {
+            if in_key && at == start && at + 1u64 < text.len() && text.byte(at + 1u64) == 58u8 { continue }
             parts.push(text[start..at].clone())
             start = at + 1u64
             in_key = in_bindings
@@ -771,22 +1780,190 @@ priv fn status_json(offset: u64, limit: u64, state: State, items: Vec<str>, conf
         Option<StatusItem>.Some(status_item(state.ranked[state.focus], items, config))
     } else { Option<StatusItem>.None }
     std.json.encode(Status {
+        reading: state.reading, progress: if state.reading { 0u64 } else { 100u64 },
         query: state.query.clone(), position: state.focus, sort: config.sort,
         totalCount: items.len() - std.num.min(items.len(), config.header_lines),
         matchCount: state.match_count, current, matches, selected,
     })
 }
 
+priv fn single_key(key: str) -> bool {
+    !key.is_empty() && std.text.decode_char(key, 0u64).len == key.len()
+}
+
+priv fn normalize_key(key: str) -> str {
+    if key == " " { return "space" }
+    if single_key(key) { return key.clone() }
+    let name = key.lower()
+    if name.starts_with("alt-") && single_key(key[4u64..key.len()]) {
+        return "alt-${key[4u64..key.len()]}"
+    }
+    match name {
+        "bspace" | "bs" => "backspace",
+        "ctrl-bs" | "ctrl-bspace" => "ctrl-backspace",
+        "ctrl-alt-h" => if std.os.target() != .Windows { "ctrl-alt-backspace" } else { name.clone() },
+        "ctrl-alt-bs" | "ctrl-alt-bspace" => "ctrl-alt-backspace",
+        "ctrl-6" => "ctrl-^",
+        "ctrl-_" => "ctrl-/",
+        "btab" => "shift-tab",
+        "ctrl-i" => "tab",
+        "ctrl-m" | "return" => "enter",
+        "escape" => "esc",
+        "del" => "delete",
+        "pgup" => "page-up",
+        "pgdn" => "page-down",
+        "alt-bs" | "alt-bspace" => "alt-backspace",
+        _ => name,
+    }
+}
+
+priv fn bind_separator(binding: str) -> u64 {
+    if binding.starts_with("::") { 1u64 } else { binding.find(":") ?? binding.len() }
+}
+
+priv fn one_of(value: str, names: [str]) -> bool {
+    for name in names { if value == name { return true } }
+    false
+}
+
+priv fn binding_key(key: str, events: bool) -> bool {
+    if key.is_empty() { return false }
+    if single_key(key) { return true }
+    let name = normalize_key(key)
+    if name.starts_with("every(") && name.ends_with(")") {
+        return events && (std.num.parse_f64(name[6u64..name.len() - 1u64]) ?? 0.0) > 0.0
+    }
+    let parts = name.split("-")
+    if name.starts_with("ctrl-") || name.starts_with("alt-") || name.starts_with("shift-") {
+        let count = 0u64
+        let offset = 0u64
+        while count < parts.len() && one_of(parts[count], ["ctrl", "alt", "shift"]) {
+            offset += parts[count].len() + 1u64
+            count += 1u64
+        }
+        if offset < name.len() {
+            let rest = name[offset..name.len()]
+            if count == 1u64 && single_key(rest) { return true }
+            if count == 2u64 && name.starts_with("ctrl-alt-") && single_key(rest) { return true }
+            if one_of(rest, ["space", "enter", "tab", "backspace", "up", "down", "left", "right", "home", "end",
+                "delete", "insert", "page-up", "page-down", "left-click", "right-click", "scroll-up", "scroll-down"]) {
+                return true
+            }
+        }
+        if name == "alt--" || name == "ctrl--" { return true }
+    }
+    if name.starts_with("f") && name.len() <= 3u64 {
+        let number = std.num.parse_u64(name[1u64..name.len()]) ?? 0u64
+        if number >= 1u64 && number <= 12u64 { return true }
+    }
+    if one_of(name, ["enter", "tab", "shift-tab", "space", "backspace", "delete", "esc", "up", "down", "left", "right",
+        "home", "end", "insert", "page-up", "page-down", "shift-up", "shift-down", "shift-left", "shift-right",
+        "left-click", "right-click", "double-click", "scroll-up", "scroll-down", "preview-scroll-up", "preview-scroll-down"]) { return true }
+    events && one_of(name, ["start", "load", "resize", "result", "result-final", "change", "focus", "multi", "one", "zero",
+        "backward-eof", "jump", "jump-cancel", "click-header", "click-footer"])
+}
+
+priv fn expects(spec: str) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    if spec.is_empty() { return result }
+    let entries = spec.split(",")
+    for at in 0..entries.len() {
+        let entry = entries[at]
+        if entry.is_empty() {
+            if at + 1u64 < entries.len() && entries[at + 1u64].is_empty() { result.insert(",", ",") }
+        } else {
+            result.insert(normalize_key(entry), entry.clone())
+        }
+    }
+    result
+}
+
+pub fn check_expectations(spec: str) -> Option<str> {
+    for key in spec.split(",") {
+        if !key.is_empty() && !binding_key(key, false) { return .Some("unsupported key: $key") }
+    }
+    .None
+}
+
+priv fn bindable_property(name: str) -> bool {
+    one_of(name, ["border-label", "ghost", "header", "header-lines", "header-label", "input-label", "list-label", "multi",
+     "nth", "with-nth", "pointer", "preview", "preview-label", "preview-window", "prompt", "query", "footer",
+     "footer-label", "search"])
+}
+
+priv fn action_supported(action: str) -> bool {
+    if one_of(action, ["abort", "accept", "accept-non-empty", "accept-or-print-query", "append-query",
+        "backward-char", "backward-delete-char", "backward-delete-char/eof", "backward-kill-subword",
+        "backward-kill-word", "backward-subword", "backward-word", "beginning-of-line", "bell", "best", "bg-cancel",
+        "cancel", "change-multi", "clear-screen", "clear-multi", "clear-selection", "close", "clear-query", "delete-char",
+        "delete-char/eof", "deselect", "deselect-all", "disable-raw", "disable-search", "down", "down-match", "down-selected",
+        "enable-raw", "enable-search", "end-of-line", "exclude", "exclude-multi", "first", "forward-char", "forward-subword",
+        "forward-word", "ignore", "jump", "kill-line", "kill-subword", "kill-word", "last", "next-history", "next-selected",
+        "page-up", "page-down", "half-page-up", "half-page-down", "hide-header", "hide-input", "hide-preview",
+        "offset-up", "offset-down", "offset-middle", "prev-history", "prev-selected",
+        "preview-down", "preview-up", "preview-page-down", "preview-page-up", "preview-half-page-down",
+        "preview-half-page-up", "preview-bottom", "preview-top", "put", "refresh-preview", "replace-query",
+        "select", "select-all", "show-header", "show-input", "show-preview", "toggle", "toggle-all", "toggle-in", "toggle-out",
+        "toggle-bind", "toggle-header", "toggle-hscroll", "toggle-input", "toggle-multi-line", "toggle-preview",
+        "toggle-preview-wrap", "toggle-preview-wrap-word", "toggle-raw", "toggle-search", "toggle-sort", "toggle-track",
+        "toggle-track-current", "toggle-wrap", "toggle-wrap-word", "track-current", "unix-line-discard", "unix-word-rubout",
+        "untrack-current", "wait", "up", "up-match", "up-selected", "yank"]) { return true }
+    let name = action_name(action)
+    if command_action(action, name).is_none() { return false }
+    if name.starts_with("change-") { return bindable_property(name[7u64..name.len()]) }
+    if name.starts_with("transform-") { return bindable_property(name[10u64..name.len()]) }
+    if name.starts_with("bg-transform-") { return bindable_property(name[13u64..name.len()]) }
+    one_of(name, ["become", "execute", "execute-silent", "pos", "preview", "print", "put", "rebind", "reload", "reload-sync",
+     "search", "transform", "bg-transform", "trigger", "unbind", "append-query"])
+}
+
+priv fn unknown_action(actions: str) -> Option<str> {
+    for action in split_actions(actions, 43u8) {
+        if !action.is_empty() && !action_supported(action.trim_start()) { return .Some("unknown action: $action") }
+    }
+    .None
+}
+
+pub fn check_bindings(spec: str) -> Option<str> {
+    let parts = split_actions(spec, 44u8)
+    for index in 0..parts.len() {
+        let binding = parts[index]
+        let at = bind_separator(binding)
+        if at == 0u64 { return .Some("key name required") }
+        let key = binding[0u64..at]
+        if !binding_key(key, true) { return .Some("unsupported key: $key") }
+        if at >= binding.len() {
+            if index + 1u64 == parts.len() { return .Some("bind action not specified: $binding") }
+            continue
+        }
+        let actions = binding[at + 1u64..binding.len()]
+        if unknown_action(actions) is .Some(error) { return .Some(error.clone()) }
+    }
+    .None
+}
+
 priv fn bindings(specs: Vec<str>) -> Map<str, str> {
     let result = Map.new<str, str>()
     for spec in specs {
+        let keys = Vec.new<str>()
         for binding in split_actions(spec, 44u8) {
-            let at = binding.find(":") ?? binding.len()
-            if at >= binding.len() || at == 0u64 { continue }
-            let key = binding[0u64..at].clone()
-            let key = if key == "bspace" { "backspace" } else { key.clone() }
-            let action = binding[at + 1u64..binding.len()].clone()
-            result.insert(move key, move action)
+            let at = bind_separator(binding)
+            if at == 0u64 { continue }
+            let key = normalize_key(binding[0u64..at].clone())
+            if at >= binding.len() {
+                keys.push(move key)
+                continue
+            }
+            keys.push(move key)
+            let sequence = binding[at + 1u64..binding.len()]
+            for name in keys {
+                let action = if sequence.starts_with("+") {
+                    let existing = result.lookup(name) ?? ""
+                    if existing.is_empty() { sequence[1u64..sequence.len()].clone() } else { "${existing}${sequence}" }
+                } else { sequence.clone() }
+                result.insert(name.clone(), move action)
+            }
+            keys.clear()
         }
     }
     result
@@ -843,21 +2020,63 @@ priv fn choose_many(mut state: State, max: u64, invert: bool) {
     }
 }
 
-priv fn word_separator(byte: u8, filepath: bool) -> bool {
-    byte <= 32u8 || (filepath && (byte == 47u8 || byte == 92u8))
+priv fn word_separator(query: str, at: u64, mode: str) -> bool {
+    let byte = query.byte(at)
+    match mode {
+        "path" => byte == 47u8 || (std.os.target() is .Windows && byte == 92u8),
+        "space" => {
+            if byte < 128u8 { return byte <= 32u8 }
+            let scalar: u32 = std.text.decode_char(query, at).c
+            scalar == 133u32 || b4b.delimiter.contains_scalar(b4b.delimiter_unicode.property("z") ?? "", scalar)
+        },
+        _ => {
+            if byte < 128u8 {
+                return !((byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 90u8) ||
+                    (byte >= 97u8 && byte <= 122u8))
+            }
+            let scalar: u32 = std.text.decode_char(query, at).c
+            !b4b.delimiter.contains_scalar(b4b.delimiter_unicode.property("l") ?? "", scalar) &&
+                !b4b.delimiter.contains_scalar(b4b.delimiter_unicode.property("n") ?? "", scalar)
+        },
+    }
 }
 
-priv fn word_forward(query: str, cursor: u64, filepath: bool) -> u64 {
+priv fn subword_boundary(query: str, previous: u64, current: u64, mode: str) -> bool {
+    if mode != "subword" { return false }
+    let before = query.byte(previous)
+    let after = query.byte(current)
+    before >= 97u8 && before <= 122u8 && after >= 65u8 && after <= 90u8
+}
+
+priv fn word_forward(query: str, cursor: u64, mode: str) -> u64 {
     let at = cursor
-    while at < query.len() && word_separator(query.byte(at), filepath) { at = query.next_grapheme(at) }
-    while at < query.len() && !word_separator(query.byte(at), filepath) { at = query.next_grapheme(at) }
+    while at < query.len() && word_separator(query, at, mode) { at = query.next_grapheme(at) }
+    if at < query.len() {
+        let previous = at
+        at = query.next_grapheme(at)
+        while at < query.len() && !word_separator(query, at, mode) && !subword_boundary(query, previous, at, mode) {
+            previous = at
+            at = query.next_grapheme(at)
+        }
+    }
     at
 }
 
-priv fn word_backward(query: str, cursor: u64, filepath: bool) -> u64 {
+priv fn word_backward(query: str, cursor: u64, mode: str) -> u64 {
     let at = cursor
-    while at > 0u64 && word_separator(query.byte(at - 1u64), filepath) { at = query.prev_grapheme(at) }
-    while at > 0u64 && !word_separator(query.byte(at - 1u64), filepath) { at = query.prev_grapheme(at) }
+    while at > 0u64 {
+        let previous = query.prev_grapheme(at)
+        if !word_separator(query, previous, mode) { break }
+        at = previous
+    }
+    if at > 0u64 {
+        at = query.prev_grapheme(at)
+        while at > 0u64 {
+            let previous = query.prev_grapheme(at)
+            if word_separator(query, previous, mode) || subword_boundary(query, previous, at, mode) { break }
+            at = previous
+        }
+    }
     at
 }
 
@@ -866,6 +2085,7 @@ priv fn edit(mut state: State, from: u64, until: u64, text: str) {
     query.push(text)
     query.push(state.query[until..state.query.len()])
     state.cursor = from + text.len()
+    if query != state.query { state.search_query = .None }
     state.query = move query
 }
 
@@ -908,73 +2128,176 @@ priv fn browse_history(mut state: State, previous: bool) {
     state.cursor = state.query.len()
 }
 
-priv fn quote_shell(word: str) -> str {
+priv struct CommandScript {
+    text: str = "",
+    quoted: Vec<str> = [],
+    cmd_shell: bool = false,
+    preview: bool = false,
+}
+
+priv fn command_shell(config: b4b.options.Config) -> str needs { std.sys.Env } {
+    if !config.with_shell.is_empty() {
+        if b4b.options.split_options(config.with_shell) is .Ok(args) && !args.is_empty() {
+            return args[0].clone()
+        }
+    }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    if !shell.is_empty() { return shell.clone() }
+    if std.os.target() is .Windows { return std.sys.Env.var("COMSPEC") ?? "cmd.exe" }
+    "sh"
+}
+
+priv fn quote_shell(word: str, shell: str, mut quoted: Vec<str>) -> str {
+    if std.os.target() is .Windows && (shell == "cmd" || shell == "cmd.exe") {
+        let index = quoted.len()
+        quoted.push(std.sys.win_quote_arg(word))
+        // Delayed expansion inserts this after cmd parses shell metacharacters.
+        return "!B4B_PLACEHOLDER_${index}!"
+    }
+    if shell == "pwsh" || shell == "pwsh.exe" || shell == "powershell" || shell == "powershell.exe" {
+        let escaped = word.replace("'", "''")
+        return "'${escaped}'"
+    }
     let result = "'"
     result.push(word.replace("'", "'\"'\"'"))
     result.push("'")
     result
 }
 
-// Expand an argument template in a single pass, so candidate text is never rescanned.
-priv fn render_command(template: str, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config) -> str
-    needs { b4b.search.DelimiterRegex } {
-    let current_indices: Vec<u64> = if index is .Some(current) { [current] } else { [] }
-    let result = ""
+priv struct Placeholder {
+    field: str,
+    selected: bool = false,
+    matched: bool = false,
+    preserve_space: bool = false,
+    raw: bool = false,
+    file: bool = false,
+}
+
+priv fn placeholder(token: str) -> Option<Placeholder> {
+    let spec = Placeholder { field: "" }
+    let at = 0u64
+    while at < token.len() {
+        match token.byte(at) {
+            43u8 => { spec.selected = true },
+            42u8 => { spec.matched = true },
+            115u8 => { spec.preserve_space = true },
+            114u8 => { spec.raw = true },
+            102u8 => { spec.file = true },
+            _ => break,
+        }
+        at += 1u64
+    }
+    spec.field = token[at..token.len()].clone()
+    if spec.field.is_empty() || spec.field == "q" || spec.field == "n" ||
+        spec.field.starts_with("q:") || b4b.template.valid_range(spec.field) { return .Some(spec) }
+    .None
+}
+
+priv fn add_replacement(mut text: str, value: str, spec: Placeholder, config: b4b.options.Config, shell: str, mut quoted: Vec<str>) {
+    if spec.file {
+        text.push(value)
+        text.push(if config.print0 { "\x00" } else { "\n" })
+    } else if spec.raw || spec.field == "n" {
+        text.push(value)
+    } else {
+        text.push(quote_shell(value, shell, mut quoted))
+    }
+}
+
+priv fn placeholder_text(spec: Placeholder, current: Vec<u64>, items: Vec<str>, state: State,
+                         config: b4b.options.Config, offset: u64, shell: str, mut quoted: Vec<str>) -> str
+    needs { std.sys.Fs } {
+    let out = ""
+    if spec.field == "q" || spec.field.starts_with("q:") {
+        let value = if spec.field == "q" { state.query.clone() }
+            else { b4b.search.project(state.query, spec.field[2u64..spec.field.len()], "") }
+        add_replacement(mut out, value, spec, config, shell, mut quoted)
+    } else {
+        let indices = if spec.matched { state.ranked.view_of() }
+            else if spec.selected && !state.selected.is_empty() { state.selected.view_of() }
+            else { current.view_of() }
+        let first = true
+        for id in indices {
+            if spec.matched && config.raw && !state.raw_matches.contains(id) { continue }
+            if !spec.file && !first { out.push(" ") }
+            first = false
+            let value = if spec.field == "n" { std.text.show(id + config.source_offset) }
+                else if spec.field.is_empty() { items[id].clone() }
+                else {
+                    let part = b4b.search.project(items[id], spec.field, config.delimiter)
+                    if spec.preserve_space { part.clone() } else { part.trim() }
+                }
+            add_replacement(mut out, value, spec, config, shell, mut quoted)
+        }
+        if first && !spec.file && !spec.raw { out.push(quote_shell("", shell, mut quoted)) }
+    }
+    if !spec.file || state.scratch.is_empty() { return out }
+    let now = std.perf.now_ns()
+    let path = std.path.join(state.scratch, "${now}-${offset}")
+    let written = try { std.sys.write_text(path, out)?; true } catch { std.sys.IoError { .. } => false }
+    if written { quote_shell(path, shell, mut quoted) } else { quote_shell("", shell, mut quoted) }
+}
+
+// Expand a command template in a single pass without rescanning substituted text.
+priv fn render_command(template: str, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config) -> CommandScript
+    needs { std.sys.Fs, std.sys.Env } {
+    let current: Vec<u64> = if index is .Some(item) { [item] } else { [] }
+    let path = command_shell(config).replace("\\", "/")
+    let slash = path.rfind("/") ?? path.len()
+    let start = if slash < path.len() { slash + 1u64 } else { 0u64 }
+    let shell = path[start..path.len()].lower()
+    let result = CommandScript { cmd_shell: std.os.target() is .Windows && (shell == "cmd" || shell == "cmd.exe") }
     let start = 0u64
     let at = 0u64
     while at < template.len() {
-        if template.byte(at) != 123u8 {
-            at = at + 1u64
-            continue
-        }
+        if template.byte(at) != 123u8 { at += 1u64; continue }
         let close = template.find_from("}", at + 1u64) ?? template.len()
         if close == template.len() { break }
-        let token = template[at + 1u64..close].clone()
+        let .Some(spec) = placeholder(template[at + 1u64..close]) else { at += 1u64; continue }
         if at > start && template.byte(at - 1u64) == 92u8 {
-            result.push(template[start..at - 1u64])
-            result.push(template[at..close + 1u64])
-            start = close + 1u64
-            at = start
-            continue
-        }
-        let all = token.starts_with("+")
-        let expression = if all { token[1u64..token.len()].clone() } else { token.clone() }
-        let substitute = expression.is_empty() || expression == "q" || expression == "n"
-            || (expression.byte(0u64) >= 48u8 && expression.byte(0u64) <= 57u8)
-            || expression.starts_with("-") || expression.starts_with("..")
-        if !substitute {
-            at = at + 1u64
-            continue
-        }
-        result.push(template[start..at])
-        if expression == "q" {
-            result.push(quote_shell(state.query))
+            result.text.push(template[start..at - 1u64])
+            result.text.push(template[at..close + 1u64])
         } else {
-            let indices = if all && !state.selected.is_empty() { state.selected.view_of() } else { current_indices.view_of() }
-            let first = true
-            for id in indices {
-                if !first { result.push(" ") }
-                first = false
-                if expression == "n" {
-                    result.push(std.text.show(id + (if id < config.header_lines { 0u64 } else { config.source_offset })))
-                } else {
-                    let field = b4b.search.project(items[id], expression, config.delimiter)
-                    result.push(quote_shell(field))
-                }
-            }
+            result.text.push(template[start..at])
+            result.text.push(placeholder_text(spec, current, items, state, config, at, shell, mut result.quoted))
         }
         start = close + 1u64
         at = start
     }
-    result.push(template[start..template.len()])
+    result.text.push(template[start..template.len()])
     result
 }
 
-priv fn action_command(script: str, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config)
+priv fn action_command(script: CommandScript, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config)
     -> std.sys.Command needs { std.sys.Env } {
-    let cmd = b4b.shell.command(script, config.with_shell)
+    let cmd = b4b.shell.command(script.text, config.with_shell)
+    if script.cmd_shell && !script.quoted.is_empty() {
+        cmd.raw_win_args = .Some("/d /s /v:on /c \"${script.text}\"")
+    }
     let overrides = Map.new<str, str>()
+    for argument in 0..script.quoted.len() {
+        overrides.insert("B4B_PLACEHOLDER_${argument}", script.quoted[argument].clone())
+    }
     overrides.insert("FZF_QUERY", state.query.clone())
+    overrides.insert("FZF_DIRECTION", if config.layout == "default" { "up" } else { "down" })
+    overrides.insert("FZF_BORDER_LABEL", config.border_label.clone())
+    overrides.insert("FZF_PREVIEW_LABEL", config.preview_label.clone())
+    overrides.insert("FZF_INPUT_LABEL", config.input_label.clone())
+    overrides.insert("FZF_HEADER_LABEL", config.header_label.clone())
+    overrides.insert("FZF_LIST_LABEL", config.list_label.clone())
+    overrides.insert("FZF_FOOTER_LABEL", config.footer_label.clone())
+    if !config.wrap.is_empty() { overrides.insert("FZF_WRAP", config.wrap.clone()) }
+    if script.preview {
+        let area = state.preview_area
+        let rows = std.text.show(area.rows)
+        let cols = std.text.show(area.cols)
+        overrides.insert("FZF_PREVIEW_LINES", rows.clone())
+        overrides.insert("FZF_PREVIEW_COLUMNS", cols.clone())
+        overrides.insert("FZF_PREVIEW_TOP", std.text.show(area.top))
+        overrides.insert("FZF_PREVIEW_LEFT", std.text.show(area.left))
+        overrides.insert("LINES", rows.clone())
+        overrides.insert("COLUMNS", cols.clone())
+    }
     overrides.insert("FZF_PROMPT", config.prompt.clone())
     overrides.insert("FZF_POINTER", config.pointer.clone())
     overrides.insert("FZF_GHOST", config.ghost.clone())
@@ -985,6 +2308,21 @@ priv fn action_command(script: str, index: Option<u64>, items: Vec<str>, state: 
     overrides.insert("FZF_SELECT_COUNT", std.text.show(state.selected.len()))
     overrides.insert("FZF_POS", std.text.show(if index.is_some() { state.focus + 1u64 } else { 0u64 }))
     overrides.insert("FZF_INPUT_STATE", if config.no_input { "hidden" } else if config.disabled { "disabled" } else { "enabled" })
+    overrides.insert("FZF_COLUMNS", std.text.show(state.content_area.cols))
+    overrides.insert("FZF_LINES", std.text.show(state.content_area.rows))
+    overrides.insert("FZF_IDLE_TIME_MS", std.text.show(state.now_ms - state.last_input_ms))
+    overrides.insert("FZF_IDLE_TIME", std.text.show((state.now_ms - state.last_input_ms) / 1000u64))
+    overrides.insert("FZF_ACTION", state.action.clone())
+    overrides.insert("FZF_KEY", state.key.clone())
+    if state.click is .Some(click) {
+        let prefix = "FZF_CLICK_${click.section}"
+        overrides.insert("${prefix}_LINE", std.text.show(click.row))
+        overrides.insert("${prefix}_COLUMN", std.text.show(click.column))
+        if !click.word.is_empty() {
+            overrides.insert("${prefix}_WORD", click.word.clone())
+            if click.section == "HEADER" { overrides.insert("${prefix}_NTH", std.text.show(click.field)) }
+        }
+    }
     if state.listener_port > 0u64 { overrides.insert("FZF_PORT", std.text.show(state.listener_port)) }
     if !state.listener_path.is_empty() { overrides.insert("FZF_SOCK", state.listener_path.clone()) }
     if index is .Some(current) {
@@ -995,7 +2333,7 @@ priv fn action_command(script: str, index: Option<u64>, items: Vec<str>, state: 
     let environment = Vec.new<str>()
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? ""
-        if key.is_empty() || overrides.contains(key) || key == "FZF_CURRENT_ITEM" { continue }
+        if key.is_empty() || overrides.contains(key) || key == "FZF_CURRENT_ITEM" || key.starts_with("FZF_CLICK_") { continue }
         let value = try { Option<str>.Some(entry.value.to_str()?) } catch { std.Malformed { .. } => Option<str>.None }
         if value is .Some(contents) { environment.push("${key}=${contents}") }
     }
@@ -1007,29 +2345,99 @@ priv fn action_command(script: str, index: Option<u64>, items: Vec<str>, state: 
     cmd
 }
 
-priv fn refresh_preview(mut state: State, items: Vec<str>, config: b4b.options.Config)
-    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
-    if config.preview.is_empty() || !state.preview_visible { return }
-    if state.focus >= state.ranked.len() {
-        state.preview_item = .None
+priv fn close_preview(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move slot is .Some(child) { std.sys.IoChild.abort(move child) }
+}
+
+priv fn stop_preview(mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    close_preview(move slot)
+    slot = .None
+}
+
+priv fn preview_without_item(template: str, state: State) -> bool {
+    let at = 0u64
+    while at < template.len() {
+        let open = template.find_from("{", at) ?? template.len()
+        if open == template.len() { return false }
+        let close = template.find_from("}", open + 1u64) ?? template.len()
+        if close == template.len() { return false }
+        at = open + 1u64
+        if open > 0u64 && template.byte(open - 1u64) == 92u8 { continue }
+        if placeholder(template[open + 1u64..close]) is .Some(spec) {
+            if spec.field == "q" || spec.field.starts_with("q:") ||
+                (spec.selected && !state.selected.is_empty()) { return true }
+        }
+    }
+    false
+}
+
+priv fn start_preview(mut state: State, items: Vec<str>, config: b4b.options.Config,
+                      mut child: Option<std.sys.IoChild>, mut output: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    if state.preview_started && state.preview_item != index { state.preview_override = .None }
+    let template = state.preview_override ?? config.preview.clone()
+    if !state.preview_visible || template.is_empty() ||
+        (index.is_none() && !preview_without_item(template, state)) {
+        stop_preview(mut child)
+        output.clear()
+        state.preview_started = false
         state.preview_text = ""
         return
     }
-    let index = state.ranked[state.focus]
-    if state.preview_item is .Some(last) {
-        if last == index && state.preview_query == state.query && state.preview_selected == state.selected { return }
-    }
-    state.preview_item = .Some(index)
+    if state.preview_started && state.preview_item == index && state.preview_query == state.query &&
+        state.preview_selected == state.selected { return }
+    state.preview_started = true
+    state.preview_item = index
     state.preview_query = state.query.clone()
     state.preview_selected = state.selected.clone()
     state.preview_scroll = 0u64
-    let command = render_command(config.preview, .Some(index), items, state, config)
-    let cmd = action_command(command, .Some(index), items, state, config)
-    cmd.timeout_ns = 2_000_000_000u64
-    state.preview_text = try {
-        let response = std.sys.Process.run_status(cmd)?
-        if response.stdout.is_empty() { response.stderr.clone() } else { response.stdout.clone() }
-    } catch { std.sys.IoError { .. } => "Preview command failed to start" }
+    state.preview_manual_scroll = false
+    close_preview(move child)
+    output.clear()
+    state.preview_text = ""
+    let command = render_command(template, index, items, state, config)
+    command.preview = true
+    let cmd = action_command(command, index, items, state, config)
+    let streams = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    }
+    child = try { Option<std.sys.IoChild>.Some(std.sys.spawn_io(cmd, streams)?) } catch {
+        std.sys.IoError { .. } => {
+            state.preview_text = "Preview command failed to start"
+            Option<std.sys.IoChild>.None
+        }
+    }
+}
+
+priv fn read_process_output(mut slot: Option<std.sys.IoChild>, mut output: std.bytes.Bytes) -> bool
+    needs { std.sys.Process } {
+    let current = move slot
+    let .Some(child) = move current else { slot = .None; return false }
+    // The Windows process reader checks its deadline before inspecting the pipe.
+    let timeout = if std.os.target() is .Windows { 1_000_000u64 } else { 0u64 }
+    let bytes = try { child.read_stdout_within(mut output, timeout)?.to_i64() } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+        std.sys.IoError { .. } => -2i64,
+    }
+    if bytes > 0 {
+        slot = .Some(move child)
+        return true
+    }
+    if bytes == -2i64 {
+        std.sys.IoChild.abort(move child)
+        slot = .None
+        return false
+    }
+    let exited = try { child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => false }
+    if bytes == 0 && exited {
+        let _ = try { std.sys.IoChild.close_exit(move child)? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        slot = .None
+    } else {
+        slot = .Some(move child)
+    }
+    false
 }
 
 priv fn terminate(move input: b4b.source.Input, state: State, key: str, status: u8) -> Selection {
@@ -1038,8 +2446,11 @@ priv fn terminate(move input: b4b.source.Input, state: State, key: str, status: 
         if !state.selected.is_empty() { indices = state.selected.clone() }
         else if state.focus < state.ranked.len() { indices.push(state.ranked[state.focus]) }
     }
-    let result = if status == 0u8 && indices.is_empty() && !state.emit_query { 1u8 } else { status }
-    Selection { input, query: state.query.clone(), indices, key: key.clone(), status: result, emit_query: state.emit_query }
+    let result = if status == 0u8 && indices.is_empty() && !state.emit_query && state.replacement.is_none() { 1u8 } else { status }
+    Selection {
+        input, query: state.query.clone(), indices, key: key.clone(), status: result,
+        emit_query: state.emit_query, printed: state.printed.clone(), replacement: state.replacement.clone(),
+    }
 }
 
 priv fn command_action(action: str, name: str) -> Option<str> {
@@ -1052,10 +2463,14 @@ priv fn command_action(action: str, name: str) -> Option<str> {
     .Some(action[start + 1u64..action.len() - 1u64].clone())
 }
 
-priv fn refilter(mut state: State, items: Vec<str>, config: b4b.options.Config)
-    needs { b4b.search.DelimiterRegex } {
-    let current = if config.track && state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
-    let matches = b4b.search.rank(items, state.query, config)
+priv fn refilter(mut state: State, items: Vec<str>, config: b4b.options.Config) needs { std.tasks.Tasks } {
+    let current = if (config.track || state.tracking_current) && state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let query = state.search_query ?? state.query.clone()
+    let ranked = b4b.search.rank(items, query, config)
+    let matches = Vec.with_capacity<u64>(ranked.len())
+    for index in ranked {
+        if !state.excluded.contains(index) { matches.push(index) }
+    }
     state.match_count = matches.len()
     state.results_changed = true
     state.raw_matches.clear()
@@ -1065,7 +2480,7 @@ priv fn refilter(mut state: State, items: Vec<str>, config: b4b.options.Config)
         state.ranked.clear()
         for offset in 0u64..items.len() - skip {
             let index = if config.tac { items.len() - 1u64 - offset } else { skip + offset }
-            state.ranked.push(index)
+            if !state.excluded.contains(index) { state.ranked.push(index) }
         }
     } else {
         state.ranked = move matches
@@ -1082,6 +2497,11 @@ priv fn refilter(mut state: State, items: Vec<str>, config: b4b.options.Config)
 priv fn shift_tail(mut state: State, dropped: u64, header: u64) {
     if dropped == 0 { return }
     let minimum = header + dropped
+    let exclusions = Set.new<u64>()
+    for index in state.excluded.items_view() {
+        if index >= minimum { let _ = exclusions.insert(index - dropped) }
+    }
+    state.excluded = move exclusions
     let marked = Vec.with_capacity<u64>(state.selected.len())
     for item in state.selected {
         if item >= minimum { marked.push(item - dropped) }
@@ -1097,31 +2517,120 @@ priv fn shift_tail(mut state: State, dropped: u64, header: u64) {
     }
     state.ranked = move remaining
     state.focus = focus
-    state.preview_item = .None
+    state.preview_started = false
 }
 
-priv fn reload(mut source: b4b.source.Input, mut state: State, mut config: b4b.options.Config, template: str)
-    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
-    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
-    let command = render_command(template, index, source.items, state, config)
-    let cmd = action_command(command, index, source.items, state, config)
-    let result = try { Option<std.sys.BytesOutput>.Some(std.sys.run_bytes(cmd, std.u64.MAX)?) }
-        catch { std.sys.IoError { .. } => Option<std.sys.BytesOutput>.None }
-    if result is .Some(output) {
-        let separator = if config.read0 { 0u8 } else { 10u8 }
-        let replacement = b4b.source.records(output.stdout, separator, config.ansi)
-        source = b4b.source.cap_input(move replacement, config.header_lines, config.tail)
-        config.source_offset = source.source_offset
-        state.input_changed = true
-        state.ranked.clear()
+priv fn restore_reload_selection(mut state: State, previous: b4b.source.Input, replacement: b4b.source.Input,
+                                config: b4b.options.Config, sync: bool) {
+    if !sync || config.id_nth.is_empty() {
         state.selected.clear()
-        state.preview_item = .None
-        refilter(mut state, source.items, config)
+        return
+    }
+    let old_selection = move state.selected
+    state.selected = Vec.new<u64>()
+    let positions = Map.new<str, u64>()
+    if !old_selection.is_empty() {
+        for index in std.num.min(config.header_lines, replacement.items.len())..replacement.items.len() {
+            let id = b4b.search.project(replacement.items[index], config.id_nth, config.delimiter)
+            if !positions.contains(id) { positions.insert(move id, index) }
+        }
+        for index in old_selection {
+            let id = b4b.search.project(previous.items[index], config.id_nth, config.delimiter)
+            if positions.lookup(id) is .Some(current) {
+                if !state.selected.contains(current) { state.selected.push(current) }
+            }
+        }
     }
 }
 
+priv fn restore_reload_focus(mut state: State, mut job: ReloadState, replacement: b4b.source.Input, config: b4b.options.Config) {
+    if job.tracked is .Some(id) {
+        for offset in 0..state.ranked.len() {
+            let current = state.ranked[offset]
+            if b4b.search.project(replacement.items[current], config.id_nth, config.delimiter) == id {
+                state.focus = offset
+                job.tracked = .None
+                break
+            }
+        }
+    }
+}
+
+priv fn request_reload(source: b4b.source.Input, mut state: State, config: b4b.options.Config, template: str, sync: bool)
+    needs { std.sys.Env, std.sys.Fs } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let command = render_command(template, index, source.items, state, config)
+    let command = action_command(command, index, source.items, state, config)
+    state.reload_request = .Some(ReloadRequest { command, sync })
+}
+
+priv fn start_reload(mut slot: Option<std.sys.IoChild>, mut job: ReloadState,
+                     mut state: State, source: b4b.source.Input, config: b4b.options.Config) -> bool
+    needs { std.sys.Process } {
+    let .Some(request) = move state.reload_request else { state.reload_request = .None; return false }
+    state.reload_request = .None
+    close_preview(move slot)
+    let streams = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    slot = try { Option<std.sys.IoChild>.Some(std.sys.spawn_io(request.command, streams)?) } catch {
+        std.sys.IoError { .. } => Option<std.sys.IoChild>.None,
+    }
+    let tracked = if config.track && !config.id_nth.is_empty() && state.focus < state.ranked.len() {
+        Option<str>.Some(b4b.search.project(source.items[state.ranked[state.focus]], config.id_nth, config.delimiter))
+    } else { Option<str>.None }
+    job = ReloadState { sync: request.sync, tracked }
+    slot.is_some()
+}
+
+priv fn pump_reload(mut slot: Option<std.sys.IoChild>, mut job: ReloadState, mut source: b4b.source.Input,
+                    mut state: State, mut config: b4b.options.Config) -> bool
+    needs { std.tasks.Tasks, std.sys.Process } {
+    if slot.is_none() { return false }
+    let previous_bytes = job.pending.len()
+    let changed = read_process_output(mut slot, mut job.pending)
+    let done = slot.is_none()
+    if !done && (!changed || job.sync) { return false }
+    let separator = if config.read0 { 0u8 } else { 10u8 }
+    let end = job.pending.len()
+    if !done {
+        while end > previous_bytes && job.pending.view_of()[end - 1u64] != separator { end -= 1u64 }
+        if end == previous_bytes { return false }
+    }
+    if end == 0 && job.started {
+        if done { state.results_changed = true }
+        return false
+    }
+    let buffer = job.pending.view_of()
+    let prior = if job.started { source.ansi_tail.clone() } else { "" }
+    let records = b4b.source.records_following(buffer[0..end], separator, config.ansi, prior)
+    let remainder = std.bytes.Bytes.new()
+    remainder.push_bytes(buffer[end..buffer.len])
+    job.pending = move remainder
+    if !job.started {
+        let replacement = b4b.source.cap_input(move records, config.header_lines, config.tail)
+        config.source_offset = replacement.source_offset
+        state.ranked.clear()
+        state.excluded.clear()
+        restore_reload_selection(mut state, source, replacement, config, job.sync)
+        source = move replacement
+        state.source_revision += 1u64
+        job.started = true
+    } else {
+        b4b.source.merge(mut source, move records)
+        source = b4b.source.cap_input(move source, config.header_lines, config.tail)
+        shift_tail(mut state, source.source_offset - config.source_offset, config.header_lines)
+        config.source_offset = source.source_offset
+    }
+    state.input_changed = true
+    state.preview_started = false
+    refilter(mut state, source.items, config)
+    restore_reload_focus(mut state, mut job, source, config)
+    true
+}
+
 priv fn execute(tty: Terminal, source: b4b.source.Input, state: State, config: b4b.options.Config, template: str, silent: bool) -> bool
-    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Fs, std.sys.Process, b4b.win_terminal.WinConsole } {
     let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
     let command = render_command(template, index, source.items, state, config)
     if silent {
@@ -1129,16 +2638,22 @@ priv fn execute(tty: Terminal, source: b4b.source.Input, state: State, config: b
         let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
         return true
     }
-    restore_tty(tty.fd, tty.input, tty.inline_clear)
-    let command = "exec </dev/tty >/dev/tty 2>&1
-$command"
-    let cmd = action_command(command, index, source.items, state, config)
-    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
-    std.os.term_enter(tty.input, tty.fd) == 0i32 && std.os.term_exit_step_for(tty.fd, 1i32, tty.setup, tty.cleanup) == 0i32
+    suspend_terminal(tty)
+    if std.os.target() is .Windows {
+        command.text = "(${command.text}) <CONIN$ >CONOUT$ 2>&1"
+        let cmd = action_command(command, index, source.items, state, config)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        command.text = "exec </dev/tty >/dev/tty 2>&1
+${command.text}"
+        let cmd = action_command(command, index, source.items, state, config)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    resume_terminal(tty)
 }
 
 priv fn transform(template: str, source: b4b.source.Input, state: State, config: b4b.options.Config) -> Option<str>
-    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
     let script = render_command(template, index, source.items, state, config)
     let cmd = action_command(script, index, source.items, state, config)
@@ -1152,24 +2667,180 @@ priv fn transform(template: str, source: b4b.source.Input, state: State, config:
     } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None }
 }
 
+priv fn rotate_options(current: str, expression: str) -> str {
+    let choices = expression.split("|")
+    for index in 0..choices.len() {
+        if choices[index] == current { return choices[(index + 1u64) % choices.len()].clone() }
+    }
+    choices[0].clone()
+}
+
+priv fn request_background(property: str, template: str, source: b4b.source.Input, mut state: State, config: b4b.options.Config)
+    needs { std.sys.Env, std.sys.Fs } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let script = render_command(template, index, source.items, state, config)
+    let command = action_command(script, index, source.items, state, config)
+    state.background_requests.push(BackgroundRequest { command, property: property.clone() })
+}
+
+priv fn update_info(mut state: State, config: b4b.options.Config, source: b4b.source.Input, mut cached: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if config.info_command.is_empty() { return }
+    let key = "${state.match_count}:${source.items.len()}:${state.selected.len()}:${state.focus}:${state.reading}:${state.query}"
+    if key == cached { return }
+    cached = key.clone()
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let script = render_command(config.info_command, index, source.items, state, config)
+    let cmd = action_command(script, index, source.items, state, config)
+    state.info_text = try {
+        let result = std.sys.Process.run_status(cmd)?
+        Option<str>.Some(std.text.trim_end(result.stdout))
+    } catch { std.sys.IoError { .. } => Option<str>.None }
+}
+
+priv fn change_property(name: str, value: str, mut state: State, mut config: b4b.options.Config, source: b4b.source.Input) -> bool needs { std.tasks.Tasks } {
+    match name {
+        "prompt" => { config.prompt = value.clone() },
+        "ghost" => { config.ghost = value.clone() },
+        "pointer" => { config.pointer = value.clone() },
+        "header" => { config.header = value.clone(); state.refresh_header = true },
+        "header-lines" => {
+            let count = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return true }
+            config.header_lines = count
+            state.refresh_header = true
+            refilter(mut state, source.items, config)
+        },
+        "footer" => { config.footer = value.clone(); state.refresh_header = true },
+        "border-label" => { config.border_label = value.clone() },
+        "header-label" => { config.header_label = value.clone() },
+        "input-label" => { config.input_label = value.clone() },
+        "list-label" => { config.list_label = value.clone() },
+        "preview-label" => { config.preview_label = value.clone() },
+        "footer-label" => { config.footer_label = value.clone() },
+        "preview" => { config.preview = value.clone(); state.preview_override = .None; state.preview_started = false },
+        "preview-window" => {
+            config.preview_window = rotate_options(config.preview_window, value)
+            state.preview_visible = preview_visibility(config.preview_window, state.preview_visible)
+            state.preview_started = false
+        },
+        "multi" => {
+            let count = if value.is_empty() { std.u64.MAX } else { std.num.parse_u64(value) ?? 0u64 }
+            config.multi = count > 0u64
+            config.multi_limit = if count == std.u64.MAX { 0u64 } else { count }
+            while state.selected.len() > count {
+                let _ = try { state.selected.pop()? } catch { std.NotFound { .. } => 0u64 }
+            }
+        },
+        "nth" => {
+            let range = rotate_options(config.nth, value)
+            if range.is_empty() || b4b.template.valid_range(range) {
+                config.nth = range.clone()
+                refilter(mut state, source.items, config)
+            }
+        },
+        "with-nth" => {
+            let expression = rotate_options(config.with_nth, value)
+            if expression.is_empty() || b4b.template.validate(expression).is_none() {
+                config.with_nth = expression.clone()
+                state.refresh_header = true
+                refilter(mut state, source.items, config)
+            }
+        },
+        "query" => { let end = state.query.len(); edit(mut state, 0u64, end, value) },
+        "search" => {
+            state.search_query = .Some(value.clone())
+            refilter(mut state, source.items, config)
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn move_to_entry(mut state: State, step: i64, selected: bool, cycle: bool) {
+    let count = state.ranked.len().to_i64()
+    let origin = state.focus.to_i64()
+    for distance in 1i64..count {
+        let candidate = origin + step * distance
+        if !cycle && (candidate < 0 || candidate >= count) { break }
+        let at = ((candidate + count) % count).to_u64()
+        let index = state.ranked[at]
+        if (selected && state.selected.contains(index)) || (!selected && state.raw_matches.contains(index)) {
+            state.focus = at
+            return
+        }
+    }
+}
+
+priv fn queue_events(mut state: State, names: str) {
+    for name in names.split(",") {
+        let event = name.trim().lower()
+        if !event.is_empty() { state.pending_events.push(event) }
+    }
+}
+
+priv fn add_actions(mut chain: Vec<str>, spec: str) {
+    let actions = split_actions(spec, 43u8)
+    for offset in 0..actions.len() { chain.push(actions[actions.len() - offset - 1u64].clone()) }
+}
+
+priv fn action_name(action: str) -> str {
+    let end = 0u64
+    while end < action.len() {
+        let byte = action.byte(end)
+        if (byte < 97u8 || byte > 122u8) && byte != 45u8 { break }
+        end += 1u64
+    }
+    action[0..end].clone()
+}
+
+priv fn bound_action(handlers: Map<str, str>, state: State, name: str) -> Option<str> {
+    if state.disabled_bindings || state.unbound.contains(name) { return .None }
+    handlers.lookup(name)
+}
+
+priv fn preview_motion(action: str, current: u64, count: u64, page: u64) -> u64 {
+    let last = count - std.num.min(count, 1u64)
+    match action {
+        "preview-top" => 0u64,
+        "preview-bottom" => count - std.num.min(count, std.num.max(page, 1u64)),
+        "preview-up" => current - std.num.min(current, 1u64),
+        "preview-down" => std.num.min(current + 1u64, last),
+        "preview-page-up" => current - std.num.min(current, page),
+        "preview-page-down" => std.num.min(current + page, last),
+        "preview-half-page-up" => current - std.num.min(current, std.num.max(page / 2u64, 1u64)),
+        _ => std.num.min(current + std.num.max(page / 2u64, 1u64), last),
+    }
+}
+
 priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, shape: Geometry, mut config: b4b.options.Config,
                     mut source: b4b.source.Input, tty: Terminal, remote: bool, split_chain: bool) -> Option<u8>
-    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
-    let chain: Vec<str> = if split_chain { split_actions(actions, 43u8) } else { [actions.clone()] }
+    needs { std.tasks.Tasks, std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Fs, std.sys.Process, b4b.win_terminal.WinConsole } {
+    let parts: Vec<str> = if split_chain { split_actions(actions, 43u8) } else { [actions.clone()] }
+    let chain = Vec.with_capacity<str>(parts.len())
+    for i in 0..parts.len() { chain.push(parts[parts.len() - i - 1u64].clone()) }
     let last_query = state.query.clone()
-    for action in chain {
+    for _ in 0u64..4096u64 {
+        let action = try { chain.pop()? } catch { std.NotFound { .. } => break }
         let action = action.trim_start()
         let cursor = state.cursor
         let len = state.query.len()
         let previous = if cursor > 0u64 { state.query.prev_grapheme(cursor) } else { cursor }
         let next = if cursor < len { state.query.next_grapheme(cursor) } else { cursor }
         let up_step = if shape.reverse { -1i64 } else { 1i64 }
+        state.action = action_name(action)
+        if state.action.is_empty() { state.action = "put" }
+        state.key = key.name.clone()
         match action {
             "wait" => {
                 if state.query != last_query {
                     refilter(mut state, source.items, config)
                     state.results_from_remote = remote
                     last_query = state.query.clone()
+                }
+                if state.reading || state.reload_request.is_some() {
+                    state.wait_actions = move chain
+                    state.wait_remote = remote
+                    return .None
                 }
             },
             "accept" => return .Some(0u8),
@@ -1184,8 +2855,8 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
                 config.disabled = action == "disable-search" || (action == "toggle-search" && !config.disabled)
                 refilter(mut state, source.items, config)
             },
-            "toggle-raw" => {
-                config.raw = !config.raw
+            "enable-raw" | "disable-raw" | "toggle-raw" => {
+                config.raw = action == "enable-raw" || (action == "toggle-raw" && !config.raw)
                 refilter(mut state, source.items, config)
             },
             "toggle-sort" => {
@@ -1204,30 +2875,189 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
             "next" => move_focus(mut state, 1i64, config.cycle),
             "page-up" => move_focus(mut state, up_step * shape.list_rows.to_i64(), false),
             "page-down" => move_focus(mut state, -up_step * shape.list_rows.to_i64(), false),
+            "half-page-up" => move_focus(mut state, up_step * std.num.max(1u64, shape.list_rows / 2u64).to_i64(), false),
+            "half-page-down" => move_focus(mut state, -up_step * std.num.max(1u64, shape.list_rows / 2u64).to_i64(), false),
             "previous-page" => move_focus(mut state, -shape.list_rows.to_i64(), false),
             "next-page" => move_focus(mut state, shape.list_rows.to_i64(), false),
             "first" | "top" => { state.focus = 0u64 },
             "last" => { if !state.ranked.is_empty() { state.focus = state.ranked.len() - 1u64 } },
+            "best" => {
+                state.focus = 0u64
+                if config.raw && !state.ranked.is_empty() && !state.raw_matches.contains(state.ranked[0]) {
+                    move_to_entry(mut state, 1i64, false, false)
+                }
+            },
+            "up-match" | "down-match" => {
+                let step = if action == "up-match" { up_step } else { -up_step }
+                if config.raw { move_to_entry(mut state, step, false, config.cycle) }
+                else { move_focus(mut state, step, config.cycle) }
+            },
+            "up-selected" | "prev-selected" | "down-selected" | "next-selected" => {
+                let step = if action == "up-selected" || action == "prev-selected" { up_step } else { -up_step }
+                move_to_entry(mut state, step, true, config.cycle)
+            },
+            "offset-up" => {
+                if state.offset > 0u64 { state.offset -= 1u64 }
+            },
+            "offset-down" => {
+                if state.offset < state.focus { state.offset += 1u64 }
+            },
+            "offset-middle" => {
+                state.offset = state.focus - std.num.min(state.focus, shape.list_rows / 2u64)
+            },
+            "exclude" | "exclude-multi" => {
+                if action == "exclude-multi" && !state.selected.is_empty() {
+                    for index in state.selected { let _ = state.excluded.insert(index) }
+                    state.selected.clear()
+                } else if state.focus < state.ranked.len() {
+                    let index = state.ranked[state.focus]
+                    let _ = state.excluded.insert(index)
+                    let keep = Vec.new<u64>()
+                    for selected in state.selected { if selected != index { keep.push(selected) } }
+                    state.selected = move keep
+                }
+                refilter(mut state, source.items, config)
+            },
             "toggle" | "select" | "deselect" => { if config.multi { toggle(mut state, config.multi_limit, action) } },
-            "deselect-all" | "clear-selection" => state.selected.clear(),
+            "toggle-in" | "toggle-out" => {
+                if config.multi { toggle(mut state, config.multi_limit, "toggle") }
+                move_focus(mut state, if action == "toggle-in" { -1i64 } else { 1i64 }, config.cycle)
+            },
+            "clear-multi" | "clear-selection" => state.selected.clear(),
+            "deselect-all" => {
+                let keep = Vec.new<u64>()
+                for index in state.selected {
+                    if !state.ranked.contains(index) || (config.raw && !state.raw_matches.contains(index)) { keep.push(index) }
+                }
+                state.selected = move keep
+            },
             "select-all" | "toggle-all" => {
                 if config.multi { choose_many(mut state, config.multi_limit, action == "toggle-all") }
             },
             "toggle-preview" => { state.preview_visible = !state.preview_visible },
+            "toggle-preview-wrap" | "toggle-preview-wrap-word" => {
+                let current = preview_layout(config.preview_window, state.content_area, config)
+                let mode = if action == "toggle-preview-wrap" { "wrap" } else { "wrap-word" }
+                let already = if mode == "wrap" { current.wrap == "char" } else { current.wrap == "word" }
+                config.preview_window.push(if already { ",nowrap" } else { ",${mode}" })
+            },
             "show-preview" => { state.preview_visible = true },
             "hide-preview" => { state.preview_visible = false },
-            "preview-up" => { if state.preview_scroll > 0u64 { state.preview_scroll = state.preview_scroll - 1u64 } },
-            "preview-down" => { if state.preview_scroll + 1u64 < state.preview_text.lines().len() { state.preview_scroll = state.preview_scroll + 1u64 } },
-            "preview-top" => { state.preview_scroll = 0u64 },
+            "close" => {
+                if state.preview_visible && (!config.preview.is_empty() || state.preview_override.is_some()) { state.preview_visible = false }
+                else { return .Some(130u8) }
+            },
+            "refresh-preview" => { state.preview_started = false },
+            "preview-up" | "preview-down" | "preview-top" | "preview-bottom" |
+            "preview-page-up" | "preview-page-down" | "preview-half-page-up" | "preview-half-page-down" => {
+                let preview_rows = shape.preview_rows - std.num.min(shape.preview_rows, shape.preview.header)
+                let count = state.preview_text.lines().len()
+                let count = count - std.num.min(count, shape.preview.header)
+                let position = preview_motion(action, state.preview_scroll, count, preview_rows)
+                if shape.preview.cycle && count > 1u64 && position == state.preview_scroll {
+                    if action.ends_with("-up") { state.preview_scroll = count - 1u64 }
+                    if action.ends_with("-down") { state.preview_scroll = 0u64 }
+                } else {
+                    state.preview_scroll = position
+                }
+                state.preview_manual_scroll = true
+            },
+            "hide-header" | "show-header" | "toggle-header" => {
+                state.header_visible = action == "show-header" || (action == "toggle-header" && !state.header_visible)
+                state.refresh_header = true
+            },
+            "hide-input" | "show-input" | "toggle-input" => {
+                config.no_input = action == "hide-input" || (action == "toggle-input" && !config.no_input)
+            },
+            "toggle-wrap" | "toggle-wrap-word" => {
+                let next = if action == "toggle-wrap" { "char" } else { "word" }
+                config.wrap = if config.wrap == next { "" } else { next }
+            },
+            "toggle-hscroll" => { config.no_hscroll = !config.no_hscroll },
+            "toggle-multi-line" => { config.multi_line = !config.multi_line },
+            "toggle-track" => { config.track = !config.track },
+            "track-current" => { state.tracking_current = true },
+            "untrack-current" => { if !config.track { state.tracking_current = false } },
+            "toggle-track-current" => { state.tracking_current = !state.tracking_current },
+            "jump" => { state.jump_mode = true },
+            "bg-cancel" => { state.cancel_background = true; state.background_requests.clear() },
+            "toggle-bind" => { state.disabled_bindings = !state.disabled_bindings },
+            "change-multi" => { let _ = change_property("multi", "", mut state, mut config, source) },
+            "bell" => { let _ = write_terminal(tty, "\x07") },
+            "replace-query" => {
+                if state.focus < state.ranked.len() { edit(mut state, 0u64, len, source.items[state.ranked[state.focus]]) }
+            },
             "next-history" => browse_history(mut state, false),
-            "previous-history" => browse_history(mut state, true),
+            "previous-history" | "prev-history" => browse_history(mut state, true),
             "clear-screen" | "ignore" => (),
             _ => {
+                let name = action_name(action)
+                if name == "print" && command_action(action, name) is .Some(value) {
+                    state.printed.push(value.clone())
+                    continue
+                }
+                if name == "put" && command_action(action, name) is .Some(value) {
+                    edit(mut state, cursor, cursor, value)
+                    continue
+                }
+                if !remote && (name == "unbind" || name == "rebind" || name == "trigger") && command_action(action, name) is .Some(keys) {
+                    let names = keys.split(",")
+                    if name == "trigger" {
+                        let handlers = bindings(config.bindings)
+                        for offset in 0..names.len() {
+                            let event = names[names.len() - offset - 1u64].trim().lower()
+                            if bound_action(handlers, state, event) is .Some(nested) {
+                                add_actions(mut chain, nested)
+                            }
+                        }
+                    } else {
+                        for key_name in names {
+                            let event = key_name.trim().lower()
+                            if name == "unbind" { let _ = state.unbound.insert(move event) }
+                            else { let _ = state.unbound.remove(event) }
+                        }
+                    }
+                    continue
+                }
+                if name == "search" && command_action(action, name) is .Some(value) {
+                    let _ = change_property("search", value, mut state, mut config, source)
+                    continue
+                }
+                if name.starts_with("change-") && (name != "change-preview" || !remote) && command_action(action, name) is .Some(value) {
+                    if change_property(name[7..name.len()], value, mut state, mut config, source) { continue }
+                }
                 if !remote {
-                    let load = command_action(action, "reload")
-                    let load = if load.is_some() { load.clone() } else { command_action(action, "reload-sync") }
+                    if name == "become" && command_action(action, name) is .Some(template) {
+                        let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+                        let script = render_command(template, index, source.items, state, config)
+                        state.replacement = .Some(action_command(script, index, source.items, state, config))
+                        return .Some(0u8)
+                    }
+                    if name == "preview" && command_action(action, name) is .Some(template) {
+                        state.preview_override = .Some(template.clone())
+                        state.preview_visible = true
+                        state.preview_started = false
+                        continue
+                    }
+                    if name == "transform" && command_action(action, name) is .Some(command) {
+                        if transform(command, source, state, config) is .Some(nested) { add_actions(mut chain, nested) }
+                        continue
+                    }
+                    if name.starts_with("bg-transform") && command_action(action, name) is .Some(command) {
+                        let property = if name.starts_with("bg-transform-") { name[13..name.len()].clone() } else { "" }
+                        request_background(property, command, source, mut state, config)
+                        continue
+                    }
+                    if name.starts_with("transform-") && command_action(action, name) is .Some(command) {
+                        if transform(command, source, state, config) is .Some(value) {
+                            let _ = change_property(name[10..name.len()], value, mut state, mut config, source)
+                        }
+                        continue
+                    }
+                    let sync_load = command_action(action, "reload-sync")
+                    let load = if sync_load.is_some() { sync_load.clone() } else { command_action(action, "reload") }
                     if load is .Some(command) {
-                        reload(mut source, mut state, mut config, command)
+                        request_reload(source, mut state, config, command, sync_load.is_some())
                         continue
                     }
                     let silent = command_action(action, "execute-silent")
@@ -1236,26 +3066,6 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
                         if !execute(tty, source, state, config, command, silent.is_some()) { return .Some(2u8) }
                         continue
                     }
-                    if command_action(action, "transform-query") is .Some(command) {
-                        if transform(command, source, state, config) is .Some(query) {
-                            edit(mut state, 0u64, len, query)
-                        }
-                        continue
-                    }
-                    if command_action(action, "transform-prompt") is .Some(command) {
-                        if transform(command, source, state, config) is .Some(prompt) {
-                            config.prompt = prompt.clone()
-                        }
-                        continue
-                    }
-                }
-                if command_action(action, "change-prompt") is .Some(prompt) {
-                    config.prompt = prompt.clone()
-                    continue
-                }
-                if command_action(action, "change-ghost") is .Some(ghost) {
-                    config.ghost = ghost.clone()
-                    continue
                 }
                 if command_action(action, "pos") is .Some(position) && !state.ranked.is_empty() {
                     let number = std.num.parse_i64(position) ?? 0i64
@@ -1264,28 +3074,28 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
                     state.focus = std.num.clamp(choice, 0i64, count - 1i64).to_u64()
                     continue
                 }
-                if command_action(action, "change-query") is .Some(query) {
-                    edit(mut state, 0u64, len, query)
-                    continue
-                }
                 if command_action(action, "append-query") is .Some(query) {
                     edit(mut state, len, len, query)
                     continue
                 }
-                if !remote && command_action(action, "change-preview") is .Some(preview) {
-                    config.preview = preview.clone()
-                    state.preview_item = .None
-                    continue
-                }
                 if config.no_input { continue }
+                let words = if config.filepath_word { "path" } else { "word" }
                 match action {
                     "backward-char" => { state.cursor = previous },
                     "forward-char" => { state.cursor = next },
                     "beginning-of-line" => { state.cursor = 0u64 },
                     "end-of-line" => { state.cursor = len },
-                    "forward-word" => { state.cursor = word_forward(state.query, cursor, config.filepath_word) },
-                    "backward-word" => { state.cursor = word_backward(state.query, cursor, config.filepath_word) },
-                    "backward-delete-char" => edit(mut state, previous, cursor, ""),
+                    "forward-word" => { state.cursor = word_forward(state.query, cursor, words) },
+                    "backward-word" => { state.cursor = word_backward(state.query, cursor, words) },
+                    "forward-subword" => { state.cursor = word_forward(state.query, cursor, "subword") },
+                    "backward-subword" => { state.cursor = word_backward(state.query, cursor, "subword") },
+                    "backward-delete-char" | "backward-delete-char/eof" => {
+                        if len == 0u64 {
+                            if action == "backward-delete-char/eof" { return .Some(130u8) }
+                            queue_events(mut state, "backward-eof")
+                        }
+                        edit(mut state, previous, cursor, "")
+                    },
                     "delete-char" => edit(mut state, cursor, next, ""),
                     "delete-char/eof" => {
                         if len == 0u64 { return .Some(130u8) }
@@ -1299,13 +3109,16 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
                         yank = state.query[cursor..len].clone()
                         edit(mut state, cursor, len, "")
                     },
-                    "backward-kill-word" | "unix-word-rubout" => {
-                        let from = word_backward(state.query, cursor, config.filepath_word)
+                    "backward-kill-word" | "backward-kill-subword" | "unix-word-rubout" => {
+                        let mode = if action == "unix-word-rubout" { "space" }
+                            else if action == "backward-kill-subword" { "subword" } else { words }
+                        let from = word_backward(state.query, cursor, mode)
                         yank = state.query[from..cursor].clone()
                         edit(mut state, from, cursor, "")
                     },
-                    "kill-word" => {
-                        let until = word_forward(state.query, cursor, config.filepath_word)
+                    "kill-word" | "kill-subword" => {
+                        let mode = if action == "kill-subword" { "subword" } else { words }
+                        let until = word_forward(state.query, cursor, mode)
                         yank = state.query[cursor..until].clone()
                         edit(mut state, cursor, until, "")
                     },
@@ -1324,9 +3137,9 @@ priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, sha
 
 priv fn change_event(mut state: State, mut yank: str, before: str, handlers: Map<str, str>, shape: Geometry,
                     mut config: b4b.options.Config, mut source: b4b.source.Input, tty: Terminal, remote: bool) -> Option<u8>
-    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    needs { std.tasks.Tasks, std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Fs, std.sys.Process, b4b.win_terminal.WinConsole } {
     if state.query == before { return .None }
-    if handlers.lookup("change") is .Some(action) {
+    if bound_action(handlers, state, "change") is .Some(action) {
         let event = Key { name: "change" }
         let status = run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, remote, true)
         if status.is_some() { return status }
@@ -1336,31 +3149,198 @@ priv fn change_event(mut state: State, mut yank: str, before: str, handlers: Map
     .None
 }
 
-pub fn interactive(move source: b4b.source.Input, config: b4b.options.Config, header_lines: Vec<str>, mut live: b4b.stream.Stream) -> Selection
-    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.search.DelimiterRegex } {
-    provide { ExitBridge, WaitBridge } {
-        interactive_tty(move source, config.clone(), header_lines, mut live)
+priv struct Timer {
+    name: str,
+    interval: u64,
+    last: u64,
+}
+
+priv fn make_timers(handlers: Map<str, str>, now: u64) -> Vec<Timer> {
+    let timers = Vec.new<Timer>()
+    for name in handlers.keys_view() {
+        if !name.starts_with("every(") || !name.ends_with(")") { continue }
+        let duration = std.num.parse_f64(name[6..name.len() - 1u64]) ?? 0.0
+        if duration <= 0.0 || duration > 86_400.0 { continue }
+        let interval = std.num.max(10u64, (duration * 1000.0).to_u64())
+        timers.push(Timer { name: name.clone(), interval, last: now })
+    }
+    timers
+}
+
+priv fn focused_identity(state: State, items: Vec<str>, config: b4b.options.Config) -> Option<str> {
+    if state.focus >= state.ranked.len() { return .None }
+    let index = state.ranked[state.focus]
+    if config.id_nth.is_empty() { return .Some("${state.source_revision}:${index + config.source_offset}") }
+    .Some(b4b.search.project(items[index], config.id_nth, config.delimiter))
+}
+
+priv fn due_events(mut timers: Vec<Timer>, mut state: State) {
+    for timer in mut timers {
+        if state.now_ms - timer.last >= timer.interval {
+            timer.last = state.now_ms
+            state.pending_events.push(timer.name.clone())
+        }
     }
 }
 
-priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.Config, header_lines: Vec<str>, mut live: b4b.stream.Stream) -> Selection
-    needs { std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.search.DelimiterRegex } {
-    let tty = try { std.os.open("/dev/tty", std.os.O_RDWR, 0u32)? } catch {
-        std.os.Errno { .. } => return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 },
+priv fn choose_jump(key: Key, labels: str, hits: Vec<Option<u64>>, state: State) -> Option<u64> {
+    if key.text.is_empty() { return .None }
+    let offset = 0u64
+    let previous: Option<u64> = .None
+    for hit in hits {
+        if hit == previous { continue }
+        previous = hit
+        let .Some(index) = hit else { continue }
+        if offset >= labels.len() { break }
+        let end = labels.next_grapheme(offset)
+        if labels[offset..end] == key.text && index < state.ranked.len() { return .Some(index) }
+        offset = end
     }
-    let fd = std.os.into_raw(move tty)
-    defer close_tty(fd)
-    let input = try { std.os.open("/dev/tty", std.os.O_RDWR | std.os.O_NONBLOCK, 0u32)? } catch {
-        std.os.Errno { .. } => return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 },
+    .None
+}
+
+priv fn click_text(key: Key, area: Rect, lines: Vec<str>, offset: u64, section: str, config: b4b.options.Config) -> Option<Click> {
+    if key.row <= area.top || key.row > area.top + area.rows ||
+        key.column <= area.left || key.column > area.left + area.cols { return .None }
+    let row = key.row - area.top
+    let index = row + offset - 1u64
+    if index >= lines.len() { return .None }
+    let column = key.column - area.left
+    let line = lines[index]
+    let click = Click { section: section.clone(), row: row + offset, column }
+    let at = 0u64
+    let position = 0u64
+    let begin = 0u64
+    let field = 0u64
+    let word = false
+    while at < line.len() {
+        let next = line.next_grapheme(at)
+        let space = line.byte(at) == 32u8 || line.byte(at) == 9u8
+        if !space && !word {
+            begin = at
+            field += 1u64
+        }
+        if !space && column > position && column <= position + b4b.display_width.range(line, at, next, config.ambidouble) {
+            let end = next
+            while end < line.len() && line.byte(end) != 32u8 && line.byte(end) != 9u8 {
+                end = line.next_grapheme(end)
+            }
+            click.word = line[begin..end].clone()
+            click.field = field
+            break
+        }
+        position += b4b.display_width.range(line, at, next, config.ambidouble)
+        at = next
+        word = !space
     }
-    let input = std.os.into_raw(move input)
-    defer close_tty(input)
-    if std.os.term_enter(input, fd) != 0i32 {
-        return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 }
+    .Some(click)
+}
+
+priv fn clear_background(mut jobs: Vec<BackgroundJob>) needs { std.sys.Process } {
+    while !jobs.is_empty() {
+        let job = try { jobs.pop_linear()? } catch { std.NotFound { .. } => break }
+        close_preview(move job.child)
     }
+}
+
+priv fn finish_background(move jobs: Vec<BackgroundJob>) needs { std.sys.Process } {
+    for job in move jobs { close_preview(move job.child) }
+}
+
+priv fn start_background(mut jobs: Vec<BackgroundJob>, mut state: State)
+    needs { std.sys.Process } {
+    if state.cancel_background {
+        clear_background(mut jobs)
+        state.cancel_background = false
+    }
+    let streams = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    for request in state.background_requests {
+        let child = try { Option<std.sys.IoChild>.Some(std.sys.spawn_io(request.command, streams)?) } catch {
+            std.sys.IoError { .. } => Option<std.sys.IoChild>.None,
+        }
+        if move child is .Some(process) {
+            jobs.push_linear(move BackgroundJob { child: .Some(move process), output: std.bytes.Bytes.new(), property: request.property.clone() })
+        }
+    }
+    state.background_requests.clear()
+}
+
+priv fn poll_background(mut jobs: Vec<BackgroundJob>, mut state: State, mut config: b4b.options.Config,
+                        source: b4b.source.Input, mut redraw: bool) -> Vec<str> needs { std.tasks.Tasks, std.sys.Process } {
+    let actions = Vec.new<str>()
+    for i in 0..jobs.len() {
+        if !jobs[i].child.is_some() { continue }
+        let _ = read_process_output(mut jobs[i].child, mut jobs[i].output)
+        if jobs[i].output.len() > 8_388_608u64 {
+            stop_preview(mut jobs[i].child)
+            jobs[i].output.clear()
+            continue
+        }
+        if !jobs[i].child.is_some() {
+            let value = std.text.trim_end(std.text.from_utf8_lossy(jobs[i].output))
+            if jobs[i].property.is_empty() { actions.push(value.clone()) }
+            else {
+                let _ = change_property(jobs[i].property, value, mut state, mut config, source)
+                redraw = true
+            }
+            jobs[i].output.clear()
+        }
+    }
+    while !jobs.is_empty() && !jobs[jobs.len() - 1u64].child.is_some() {
+        let job = try { jobs.pop_linear()? } catch { std.NotFound { .. } => break }
+        close_preview(move job.child)
+    }
+    actions
+}
+
+priv fn stacked_actions(actions: Vec<str>) -> str {
+    let out = ""
+    for i in 0..actions.len() {
+        if i != 0u64 { out.push("+") }
+        out.push(actions[actions.len() - 1u64 - i])
+    }
+    out
+}
+
+pub fn interactive(move source: b4b.source.Input, config: b4b.options.Config, header_lines: Vec<str>,
+                   mut live: b4b.stream.Stream, boot: BootSource) -> Selection
+    needs { std.tasks.Tasks, TtyDevice, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.win_terminal.WinConsole } {
+    provide { ExitBridge, WaitBridge } {
+        interactive_tty(move source, config.clone(), header_lines, mut live, boot)
+    }
+}
+
+priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.Config, header_lines: Vec<str>,
+                        mut live: b4b.stream.Stream, boot: BootSource) -> Selection
+    needs { std.tasks.Tasks, std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge, TtyDevice, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.win_terminal.WinConsole } {
+    let .Some(tty) = open_terminal(config) else {
+        return Selection { input: source, query: config.query.clone(), indices: [], key: "", status: 2u8 }
+    }
+    defer close_terminal(move tty)
     let inline = !config.height.is_empty() && config.height != "100%"
-    let launch_size = display_size(fd)
-    let reserved = screen_height(config, force_minimum(launch_size.rows.to_u64(), 24u64), source.items.len())
+    let launch_size = display_size(tty)
+    let launch_rows = force_minimum(launch_size.rows.to_u64(), 24u64)
+    let launch_cols = force_minimum(launch_size.cols.to_u64(), 80u64)
+    let adaptive = config.height.starts_with("~")
+    if adaptive && !live.done {
+        let capacity = if config.tail == 0u64 { launch_rows }
+            else { std.num.min(launch_rows, config.tail) + std.num.min(launch_rows, config.header_lines) }
+        let maximum = screen_height(config, launch_rows, launch_cols, capacity)
+        loop {
+            let incoming = b4b.stream.pump(mut live, mut source)
+            if live.done || screen_height(config, launch_rows, launch_cols, source.items.len()) >= maximum { break }
+            if !incoming { std.sys.Clock.sleep(std.time.millis(10i64)) }
+        }
+        if config.tail > 0u64 {
+            source = b4b.source.cap_input(move source, config.header_lines, config.tail)
+            config.source_offset = source.source_offset
+        }
+    }
+    let initial_headers = if adaptive { source.items.slice(0u64, std.num.min(config.header_lines, source.items.len())) }
+        else { header_lines.clone() }
+    let reserved = screen_height(config, launch_rows, launch_cols, source.items.len())
     let on = HIDE_CURSOR.clone()
     let off = RESET.clone()
     off.push(SHOW_CURSOR)
@@ -1386,15 +3366,16 @@ priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.
         on.push(ENABLE_MOUSE)
         off.push(DISABLE_MOUSE)
     }
-    let tty = Terminal { fd, input, setup: on, cleanup: off, inline_clear }
-    defer restore_tty(fd, input, tty.inline_clear)
-    if std.os.term_exit_step_for(fd, 1i32, tty.setup, tty.cleanup) != 0i32 {
+    tty.setup = on.clone()
+    tty.cleanup = off.clone()
+    tty.inline_clear = inline_clear.clone()
+    if !resume_terminal(tty) {
         return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 }
     }
     let server = b4b.listener.Listener.inactive()
     if !config.listen.is_empty() {
         let api_key = std.sys.Env.var("FZF_API_KEY") ?? ""
-        match b4b.listener.open(config.listen, api_key) {
+        match b4b.listener.open(config.listen, api_key, config.listen_unsafe) {
             .Ok(bound) => { server = move bound },
             .Err(error) => return Selection { input: source, query: config.query.clone(), indices: [], key: "", status: 2u8, error },
         }
@@ -1406,28 +3387,81 @@ priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.
     let cursor = query.len()
     let state = State {
         query, cursor, ranked: Vec.new<u64>(), history, history_at, selected: Vec.new<u64>(),
-        preview_visible: !config.preview_window.contains("hidden"), listener_port: server.port, listener_path: server.path.clone(),
+        preview_visible: preview_visibility(config.preview_window, true), listener_port: server.port, listener_path: server.path.clone(),
     }
+    let scratch = try { Option<std.r#test.TempDir>.Some(std.r#test.TempDir.with_prefix("b4b-placeholder")?) }
+        catch { std.sys.IoError { .. } => Option<std.r#test.TempDir>.None }
+    if scratch is .Some(directory) { state.scratch = std.r#test.TempDir.path(directory).clone() }
+    defer {
+        if move scratch is .Some(directory) {
+            let files = try { std.sys.Fs.list(state.scratch)? }
+                catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+            if state.replacement.is_some() && !files.is_empty() {
+                let _ = std.r#test.TempDir.keep(move directory)
+            } else {
+                std.r#test.TempDir.close_quiet(move directory)
+            }
+        }
+    }
+    if boot is .Command(command) { state.reload_request = .Some(ReloadRequest { command: command.clone(), sync: false }) }
     refilter(mut state, source.items, config)
     let header = if config.header.is_empty() { Vec.new<str>() } else { config.header.lines() }
-    for index in 0u64..header_lines.len() { header.push(b4b.search.display(header_lines[index], index, config)) }
+    for index in 0u64..initial_headers.len() { header.push(b4b.search.display(initial_headers[index], index, config)) }
     let footer = if config.footer.is_empty() { Vec.new<str>() } else { config.footer.lines() }
     let handlers = bindings(config.bindings)
-    let expected = config.expect.split(",")
+    let now = std.sys.Clock.now() / 1_000_000u64
+    state.last_input_ms = now
+    state.now_ms = now
+    let timers = make_timers(handlers, now)
+    let last_focus: Option<str> = .None
+    let last_selection = Vec.new<u64>()
+    let expected = expects(config.expect)
     let yank = ""
     let redraw = true
+    let list_hits = Vec.new<Option<u64>>()
+    let preview_child: Option<std.sys.IoChild> = .None
+    let preview_bytes = std.bytes.Bytes.new()
+    defer close_preview(move preview_child)
+    let reload_child: Option<std.sys.IoChild> = .None
+    let reload_job = ReloadState {}
+    defer close_preview(move reload_child)
+    let background_jobs = Vec.new_linear<BackgroundJob>()
+    let background_actions = Vec.new<str>()
+    defer finish_background(move background_jobs)
+    let last_info = ""
+    let last_click: Option<(u64, u64)> = .None
     let started = false
     let loaded = false
     let use_stream = !live.done
+    let walking = boot is .Walk
+    let walker = b4b.source.Walker.new(config)
     loop {
-        let size = display_size(fd)
+        let size = display_size(tty)
         let cols = force_minimum(size.cols.to_u64(), 80u64)
         let rows = if inline { reserved } else { force_minimum(size.rows.to_u64(), 24u64) }
+        state.now_ms = std.sys.Clock.now() / 1_000_000u64
+        if state.coordinate_cols != cols || state.coordinate_rows != rows {
+            if state.coordinate_cols != 0u64 { queue_events(mut state, "resize") }
+            state.coordinate_cols = cols
+            state.coordinate_rows = rows
+            redraw = true
+        }
+        if started && start_reload(mut reload_child, mut reload_job, mut state, source, config) {
+            loaded = false
+            walking = false
+            if use_stream {
+                b4b.stream.stop(mut live)
+                use_stream = false
+            }
+        }
+        if pump_reload(mut reload_child, mut reload_job, mut source, mut state, mut config) { redraw = true }
         if state.input_changed && use_stream {
             b4b.stream.stop(mut live)
             use_stream = false
         }
-        let incoming = started && use_stream && b4b.stream.pump(mut live, mut source)
+        let incoming = started && ((use_stream && b4b.stream.pump(mut live, mut source))
+            || (walking && walker.pump(mut source)))
+        if walker.done { walking = false }
         if live.failed {
             let result = terminate(move source, state, "", 2u8)
             result.error = "could not read standard input"
@@ -1443,18 +3477,30 @@ priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.
             refilter(mut state, source.items, config)
             redraw = true
         }
-        if state.input_changed || (incoming && config.header_lines > 0) {
-            header = if config.header.is_empty() { Vec.new<str>() } else { config.header.lines() }
-            for index in 0u64..std.num.min(config.header_lines, source.items.len()) {
-                header.push(b4b.search.display(source.items[index], index, config))
+        if state.input_changed || state.refresh_header || (incoming && config.header_lines > 0) {
+            header = if config.header.is_empty() || !state.header_visible { Vec.new<str>() } else { config.header.lines() }
+            if state.header_visible {
+                for index in 0u64..std.num.min(config.header_lines, source.items.len()) {
+                    header.push(b4b.search.display(source.items[index], index, config))
+                }
             }
+            footer = if config.footer.is_empty() { Vec.new<str>() } else { config.footer.lines() }
             state.input_changed = false
+            state.refresh_header = false
+            redraw = true
         }
+        state.reading = reload_child.is_some() || walking || (use_stream && !live.done)
         let shape = geometry(rows, cols, config, state, header, footer)
-        if !started || (!loaded && (!use_stream || live.done)) {
+        state.content_area = shape.content
+        start_background(mut background_jobs, mut state)
+        for action in poll_background(mut background_jobs, mut state, mut config, source, mut redraw) {
+            background_actions.push(action.clone())
+        }
+        if state.refresh_header { redraw = true; continue }
+        if !started || (!loaded && !state.reading) {
             let name = if !started { "start" } else { "load" }
             if !started { started = true } else { loaded = true; state.results_changed = true }
-            if handlers.lookup(name) is .Some(action) {
+            if bound_action(handlers, state, name) is .Some(action) {
                 let event = Key { name }
                 let before = state.query.clone()
                 if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, false, true) is .Some(status) {
@@ -1474,9 +3520,9 @@ priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.
             state.results_from_remote = false
             let count = state.match_count
             let before = state.query.clone()
-            for name in ["result", if loaded { "result-final" } else { "" }, if count == 0u64 { "zero" } else if count == 1u64 { "one" } else { "" }] {
+            for name in ["result", if loaded && reload_child.is_none() { "result-final" } else { "" }, if count == 0u64 { "zero" } else if count == 1u64 { "one" } else { "" }] {
                 if name.is_empty() { continue }
-                let .Some(action) = handlers.lookup(name) else { continue }
+                let .Some(action) = bound_action(handlers, state, name) else { continue }
                 let event = Key { name: name.clone() }
                 if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, remote, true) is .Some(status) {
                     if status == 0u8 { remember(state, config) }
@@ -1487,73 +3533,217 @@ priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.
                 if status == 0u8 { remember(state, config) }
                 return terminate(move source, state, "", status)
             }
-            if state.results_changed || state.input_changed { redraw = true; continue }
+            if state.results_changed || state.input_changed || state.refresh_header { redraw = true; continue }
+        }
+        let resume = if !state.reading && !state.wait_actions.is_empty() {
+            let actions = stacked_actions(state.wait_actions)
+            state.wait_actions.clear()
+            actions
+        } else { "" }
+        if !resume.is_empty() || !background_actions.is_empty() {
+            let before = state.query.clone()
+            let count = background_actions.len()
+            background_actions.push(resume.clone())
+            for i in 0..background_actions.len() {
+                let action = background_actions[i]
+                let remote = i == count && state.wait_remote
+                if action.is_empty() { continue }
+                if run_actions(mut state, mut yank, action, Key { name: "transform" }, shape, mut config,
+                               mut source, tty, remote, true) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+            }
+            background_actions.clear()
+            if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, state.wait_remote) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+            redraw = true
+            continue
+        }
+        if handlers.contains("focus") {
+            let current = focused_identity(state, source.items, config)
+            if current != last_focus {
+                last_focus = current.clone()
+                if current.is_some() { queue_events(mut state, "focus") }
+            }
+        }
+        if handlers.contains("multi") && state.selected != last_selection {
+            last_selection = state.selected.clone()
+            queue_events(mut state, "multi")
+        }
+        due_events(mut timers, mut state)
+        if !state.pending_events.is_empty() {
+            let events = move state.pending_events
+            state.pending_events = Vec.new<str>()
+            let before = state.query.clone()
+            let remote = state.remote_focus
+            let ran = false
+            for name in events {
+                let .Some(action) = bound_action(handlers, state, name) else { continue }
+                ran = true
+                if run_actions(mut state, mut yank, action, Key { name: name.clone() }, shape, mut config,
+                               mut source, tty, remote, true) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+            }
+            if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, remote) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+            if ran { redraw = true; continue }
         }
         scroll_focus(mut state, shape.list_rows, config.scroll_off)
-        refresh_preview(mut state, source.items, config)
-        if redraw && !draw_frame(fd, inline, shape, source.items, state, config, header, footer) { return terminate(move source, state, "", 2u8) }
+        keep_wrapped_focus(mut state, shape, source.items, config)
+        if redraw { update_info(mut state, config, source, mut last_info) }
+        let preview_area = Rect { top: shape.preview_top, left: shape.preview_left,
+                                  rows: shape.preview_rows, cols: shape.preview_cols }
+        if state.preview_area.top != preview_area.top || state.preview_area.left != preview_area.left ||
+            state.preview_area.rows != preview_area.rows || state.preview_area.cols != preview_area.cols {
+            state.preview_area = preview_area
+            state.preview_started = false
+        }
+        start_preview(mut state, source.items, config, mut preview_child, mut preview_bytes)
+        if read_process_output(mut preview_child, mut preview_bytes) {
+            let text = std.text.from_utf8_lossy(preview_bytes)
+            let clear = text.rfind("\x1b[2J") ?? text.len()
+            state.preview_text = if clear < text.len() {
+                text[clear + 4u64..text.len()].clone()
+            } else { text.clone() }
+            if preview_bytes.len() >= 8_388_608u64 { stop_preview(mut preview_child) }
+            redraw = true
+        }
+        if redraw && !draw_frame(tty, inline, shape, source, state, config, header, footer, mut list_hits) { return terminate(move source, state, "", 2u8) }
         if !config.listen.is_empty() {
-            let actions = b4b.listener.poll(mut server) { (offset: u64, limit: u64) -> str => status_json(offset, limit, state, source.items, config) }
+            let actions = b4b.listener.poll(mut server, unknown_action) { (offset: u64, limit: u64) -> str => status_json(offset, limit, state, source.items, config) }
             if !actions.is_empty() {
+                let safe_only = !server.allow_commands
+                state.remote_focus = safe_only
                 let before = state.query.clone()
                 let event = Key { name: "http" }
                 for action in actions {
-                    if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, true, false) is .Some(status) {
+                    if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, safe_only, !safe_only) is .Some(status) {
                         if status == 0u8 { remember(state, config) }
                         return terminate(move source, state, "", status)
                     }
                 }
-                if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, true) is .Some(status) {
+                if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, safe_only) is .Some(status) {
                     if status == 0u8 { remember(state, config) }
                     return terminate(move source, state, "", status)
                 }
-                if state.results_changed { state.results_from_remote = true }
+                if state.results_changed { state.results_from_remote = safe_only }
                 redraw = true
                 continue
             }
         }
-        let waiting_for_input = use_stream && !live.done
-        let timeout = if waiting_for_input { 30_000_000i64 } else if config.listen.is_empty() { -1i64 } else { 50_000_000i64 }
-        let ready = std.os.term_wait_for(input, input, fd, timeout)
+        let waiting_for_input = walking || (use_stream && !live.done)
+        let timeout = if !timers.is_empty() { 10_000_000i64 }
+            else if waiting_for_input || preview_child.is_some() || reload_child.is_some() || !background_jobs.is_empty() { 30_000_000i64 }
+            else if config.listen.is_empty() { -1i64 } else { 50_000_000i64 }
+        let ready = wait_terminal(mut tty, timeout)
         if ready < 0i32 {
             if ready == -std.os.EINTR { continue }
             return terminate(move source, state, "", 2u8)
         }
         redraw = (ready & 2i32) != 0i32
         if (ready & 1i32) == 0i32 { continue }
-        let key = read_key(input)
+        let key = read_key(mut tty)
         if key.name == "retry" {
             std.sys.Clock.sleep(std.time.millis(8i64))
             continue
         }
         redraw = true
+        if (key.name == "scroll-up" || key.name == "scroll-down") &&
+            key.row > shape.preview_top && key.row <= shape.preview_top + shape.preview_rows &&
+            key.column > shape.preview_left && key.column <= shape.preview_left + shape.preview_cols {
+            key.name = "preview-${key.name}"
+        }
+        state.remote_focus = false
+        state.last_input_ms = std.sys.Clock.now() / 1_000_000u64
+        state.now_ms = state.last_input_ms
+        if !state.wait_actions.is_empty() {
+            let action = bound_action(handlers, state, key.name) ?? default_action(key.name, shape.reverse, !config.history.is_empty())
+            let parts = split_actions(action, 43u8)
+            if !parts.contains("abort") && !parts.contains("cancel") { continue }
+            state.wait_actions.clear()
+            let rest = Vec.new<str>()
+            for part in parts {
+                if part != "abort" && part != "cancel" { rest.push(part.clone()) }
+            }
+            let before = state.query.clone()
+            if !rest.is_empty() && run_actions(mut state, mut yank, std.text.join(rest, "+"), key, shape,
+                    mut config, mut source, tty, false, true) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+            if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, false) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+            continue
+        }
         if key.name == "paste-start" { state.paste = true; continue }
         if key.name == "paste-end" { state.paste = false; continue }
+        if state.jump_mode {
+            state.jump_mode = false
+            if choose_jump(key, config.jump_labels, list_hits, state) is .Some(index) {
+                state.focus = index
+                queue_events(mut state, "jump")
+            } else { queue_events(mut state, "jump-cancel") }
+            continue
+        }
+        let previous_focus = state.focus
         let before = state.query.clone()
         if state.paste && !config.no_input {
             let cursor = state.cursor
             let text = if key.name == "enter" || key.name == "ctrl-j" || key.name == "tab" { " " } else { key.text.clone() }
             edit(mut state, cursor, cursor, text)
-        } else if (key.name == "left-click" || key.name == "right-click") && !inline {
+        } else if (key.name == "left-click" || key.name == "right-click") && !inline &&
+            bound_action(handlers, state, key.name).is_none() && expected.lookup(key.name).is_none() {
+            let fixed_click = click_text(key, shape.fixed_area, header, 0u64, "HEADER", config)
+            let header_click = if fixed_click.is_some() { fixed_click.clone() }
+                else { click_text(key, shape.header_area, header, shape.fixed_count, "HEADER", config) }
+            if header_click.is_some() {
+                state.click = header_click.clone()
+                queue_events(mut state, "click-header")
+            } else if click_text(key, shape.footer_area, footer, 0u64, "FOOTER", config) is .Some(click) {
+                state.click = .Some(click.clone())
+                queue_events(mut state, "click-footer")
+            }
             if key.row > shape.list_top && key.row <= shape.list_top + shape.list_extent {
                 let physical = key.row - shape.list_top - 1u64
-                let oriented = if shape.reverse { physical } else { shape.list_extent - physical - 1u64 }
-                let at = state.offset + oriented / shape.list_step
-                if oriented % shape.list_step == 0 && at < state.ranked.len() {
-                    state.focus = at
-                    if key.name == "right-click" && config.multi { toggle(mut state, config.multi_limit, "toggle") }
+                if physical < list_hits.len() && list_hits[physical] is .Some(at) {
+                    if at < state.ranked.len() {
+                        state.focus = at
+                        if key.name == "right-click" && config.multi { toggle(mut state, config.multi_limit, "toggle") }
+                        if key.name == "left-click" {
+                            if last_click is .Some((prior, time)) && prior == at && state.now_ms - time < 500u64 {
+                                if bound_action(handlers, state, "double-click").is_none() {
+                                    remember(state, config)
+                                    return terminate(move source, state, "", 0u8)
+                                }
+                                queue_events(mut state, "double-click")
+                                last_click = .None
+                            } else {
+                                last_click = .Some((at, state.now_ms))
+                            }
+                        }
+                    }
                 }
             }
-        } else if !key.name.is_empty() && expected.contains(key.name) {
+        } else if expected.lookup(key.name) is .Some(expected_key) {
             remember(state, config)
-            return terminate(move source, state, key.name, 0u8)
+            return terminate(move source, state, expected_key, 0u8)
         } else {
-            let action = handlers.lookup(key.name) ?? default_action(key.name, shape.reverse, !config.history.is_empty())
+            let action = bound_action(handlers, state, key.name) ?? default_action(key.name, shape.reverse, !config.history.is_empty())
             if run_actions(mut state, mut yank, action, key, shape, mut config, mut source, tty, false, true) is .Some(status) {
                 if status == 0u8 { remember(state, config) }
                 return terminate(move source, state, "", status)
             }
         }
+        if state.focus != previous_focus { state.tracking_current = false }
         if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, false) is .Some(status) {
             if status == 0u8 { remember(state, config) }
             return terminate(move source, state, "", status)

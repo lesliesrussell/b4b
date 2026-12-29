@@ -1,0 +1,40 @@
+namespace b4b.delimiter_tests
+
+priv fn assert_span(pattern: str, text: str, from: u64, start: u64, end: u64) {
+    let .Some(regex) = b4b.delimiter.compile(pattern) else { assert false; return }
+    let work = b4b.delimiter.scratch(regex)
+    let .Some(found) = b4b.delimiter.find_next(regex, text, from, mut work) else { assert false; return }
+    assert found.start == start
+    assert found.end == end
+}
+
+test "delimiter regex honors alternative priority and greedy or lazy repeats" {
+    assert_span("a|ab", "xxabyy", 0, 2, 3)
+    assert_span("ab|a", "xxabyy", 0, 2, 4)
+    assert_span("a{2,4}?", "xaaaaa", 0, 1, 3)
+    assert_span("a{2,4}", "xaaaaa", 0, 1, 5)
+    assert_span("(?U)a+", "xaaaaa", 0, 1, 2)
+    assert_span("(?:|a)*", "ab", 0, 0, 0)
+    assert_span("(?:|a)+", "ab", 0, 0, 0)
+    assert_span(r#"\Qab[+\E"#, "xxab[+yy", 0, 2, 6)
+    assert_span("a{01}", "xa{01}", 0, 1, 6)
+}
+
+test "delimiter regex supports Unicode classes and anchors in original text" {
+    assert_span(r#"\p{Greek}+"#, "aΩΣb", 0, 1, 5)
+    assert_span(r#"(?i)\p{Lu}+"#, "_æØß", 0, 1, 7)
+    assert_span(r#"(?i:[A-Z])"#, "_Kq", 0, 1, 4)
+    assert_span(r#"[^\W_]+"#, "~_x9_", 0, 2, 4)
+    assert_span(r#"^|$"#, "abc", 1, 3, 3)
+    assert_span(r#"(?m)^b"#, "a\nb", 1, 2, 3)
+    assert_span(r#"\bword\b"#, "_ notword word.", 0, 10, 14)
+}
+
+test "delimiter regex refuses unsupported and malformed syntax" {
+    assert b4b.delimiter.compile("[").is_none()
+    assert b4b.delimiter.compile("a**").is_none()
+    assert b4b.delimiter.compile("(?!x)").is_none()
+    assert b4b.delimiter.compile(r#"\p{Latn}"#).is_none()
+    assert b4b.delimiter.compile(r#"(ab)\1"#).is_none()
+    assert b4b.delimiter.compile("a{1001}").is_none()
+}

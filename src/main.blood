@@ -2,6 +2,54 @@ namespace b4b
 
 extern service ExitProcess {
     fn terminate(status: i32) = "exit"
+    fn replace(path: std.ffi.CStr, @ptr args: [u64], @ptr env: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn duplicate(old_fd: i32, new_fd: i32) -> i32 fails { std.os.Errno } = "dup2"
+}
+
+priv fn process_replace(cmd: std.sys.Command) -> i32
+    needs { ExitProcess, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.mem.Arena }
+    fails { std.Malformed, std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        return match std.sys.IoChild.wait(move child)? {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => 128i32 + number.to_i32(),
+            .Unknown => 126i32,
+        }
+    }
+    let argv = Vec.with_capacity<u64>(cmd.args.len() + 2u64)
+    argv.push(std.ffi.CStr.from_str(cmd.program)?.as_ptr())
+    for arg in cmd.args { argv.push(std.ffi.CStr.from_str(arg)?.as_ptr()) }
+    argv.push(0u64)
+    let env = Vec.new<u64>()
+    if cmd.env is .Some(entries) {
+        for entry in entries { env.push(std.ffi.CStr.from_str(entry)?.as_ptr()) }
+    }
+    env.push(0u64)
+    if !std.sys.Stdio.is_tty(0i32) {
+        let tty = std.os.open("/dev/tty", std.os.O_RDONLY, 0u32) ?? std.os.from_raw(-1i32)
+        let fd = std.os.into_raw(move tty)
+        if fd >= 0i32 {
+            let _ = ExitProcess.duplicate(fd, 0i32) ?? -1i32
+            if fd != 0i32 { std.os.close_quiet(move std.os.from_raw(fd)) }
+        }
+    }
+    let paths: Vec<str> = if cmd.program.contains("/") { [cmd.program.clone()] } else {
+        let dirs = (std.sys.Env.var("PATH") ?? "/bin:/usr/bin").split(":")
+        let paths = Vec.with_capacity<str>(dirs.len())
+        for dir in dirs { paths.push(std.path.join(if dir.is_empty() { "." } else { dir.clone() }, cmd.program)) }
+        paths
+    }
+    let status = 127i32
+    for path in paths {
+        let name = std.ffi.CStr.from_str(path)?
+        let error = try { let _ = ExitProcess.replace(name, argv, env)?; 0i32 } catch { std.os.Errno { code } => code }
+        if error != std.os.ENOENT && error != std.os.ENOTDIR { status = 126i32 }
+    }
+    std.sys.Stdio.eprintln("b4b: could not execute ${cmd.program}")
+    status
 }
 
 priv fn append_record(mut out: std.bytes.Bytes, record: [u8], zero: bool) {
@@ -9,10 +57,11 @@ priv fn append_record(mut out: std.bytes.Bytes, record: [u8], zero: bool) {
     out.push_byte(if zero { 0u8 } else { 10u8 })
 }
 
-priv fn output(input: source.Input, indices: Vec<u64>, query: str, key: str, config: options.Config, interactive: bool) -> i32 needs { std.sys.Stdio, search.DelimiterRegex } fails { std.sys.IoError } {
+priv fn output(input: source.Input, indices: Vec<u64>, query: str, key: str, config: options.Config, interactive: bool, printed: Vec<str>) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let buffer = std.bytes.Bytes.with_capacity(32768)
     if config.print_query { append_record(mut buffer, query, config.print0) }
     if interactive && !config.expect.is_empty() { append_record(mut buffer, key, config.print0) }
+    for line in printed { append_record(mut buffer, line, config.print0) }
     for index in indices {
         let item = search.accepted(input.items[index], index, config)
         append_record(mut buffer, item, config.print0)
@@ -26,7 +75,7 @@ priv fn output(input: source.Input, indices: Vec<u64>, query: str, key: str, con
 }
 
 priv fn stream_filter(mut live: stream.Stream, query: str, config: options.Config) -> i32
-    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, search.DelimiterRegex } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, win_terminal.WinConsole } fails { std.sys.IoError } {
     let buffer = std.bytes.Bytes.with_capacity(32768)
     let pattern = search.pattern(query, config, false)
     let index = 0u64
@@ -61,7 +110,76 @@ priv fn stream_filter(mut live: stream.Stream, query: str, config: options.Confi
     status
 }
 
-priv fn run() -> i32 needs { std.os.Libc, search.DelimiterRegex, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn read_until_decided(mut live: stream.Stream, mut config: options.Config) -> source.Input
+    needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, win_terminal.WinConsole } {
+    let input = source.Input {}
+    while !live.done {
+        if stream.pump(mut live, mut input) {
+            input = source.cap_input(move input, config.header_lines, config.tail)
+            config.source_offset = input.source_offset
+            let count = search.rank(input.items, config.query, config).len()
+            if count > 1u64 || (count == 1u64 && !config.select1) { break }
+        } else if !live.done {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+    }
+    input
+}
+
+priv fn milliseconds(mut text: str, nanoseconds: u64) {
+    std.text.push_f64(mut text, nanoseconds.to_f64() / 1_000_000.0, 2)
+    text.push("ms")
+}
+
+priv fn benchmark(items: Vec<str>, query: str, config: options.Config, ingestion: u64) -> i32
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if config.print_query {
+        let record = std.bytes.Bytes.with_capacity(query.len() + 1)
+        append_record(mut record, query, config.print0)
+        std.sys.Stdio.write_out(record)?
+    }
+    let started = std.sys.Clock.now()
+    let iterations = 0u64
+    let total: f64 = 0.0
+    let minimum = std.u64.MAX
+    let maximum = 0u64
+    let count = 0u64
+    loop {
+        let before = std.sys.Clock.now()
+        count = search.rank(items, query, config).len()
+        let now = std.sys.Clock.now()
+        let elapsed = now - before
+        iterations += 1
+        total += elapsed.to_f64()
+        minimum = std.num.min(minimum, elapsed)
+        maximum = std.num.max(maximum, elapsed)
+        if now - started >= config.benchmark_ns { break }
+    }
+    let report = "  "
+    std.text.push_u64(mut report, iterations)
+    report.push(" iterations  avg: ")
+    milliseconds(mut report, (total / iterations.to_f64()).to_u64())
+    report.push("  min: ")
+    milliseconds(mut report, minimum)
+    report.push("  max: ")
+    milliseconds(mut report, maximum)
+    report.push("  total: ")
+    std.text.push_f64(mut report, total / 1_000_000_000.0, 2)
+    report.push("s  items: ")
+    std.text.push_u64(mut report, items.len())
+    report.push("  matches: ")
+    std.text.push_u64(mut report, count)
+    report.push(" (")
+    if items.is_empty() { report.push("NaN") }
+    else { std.text.push_f64(mut report, 100.0 * count.to_f64() / items.len().to_f64(), 2) }
+    report.push("%)  ingestion: ")
+    milliseconds(mut report, ingestion)
+    report.push("\n")
+    std.sys.Stdio.write_out(report)?
+    0
+}
+
+priv fn run() -> i32 needs { std.tasks.Tasks, ExitProcess, std.os.Libc, terminal.TtyDevice, win_terminal.WinConsole, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.mem.Arena } fails { std.sys.IoError } {
     let args = std.os.args()
     let defaults = std.sys.Env.var("FZF_DEFAULT_OPTS") ?? ""
     let path = std.sys.Env.var("FZF_DEFAULT_OPTS_FILE") ?? ""
@@ -106,10 +224,8 @@ priv fn run() -> i32 needs { std.os.Libc, search.DelimiterRegex, std.sys.Stdio, 
     if !config.scheme_explicit && std.sys.Stdio.is_tty(0) && !config.bind.contains("start:reload") && !config.bind.contains("start:transform") {
         config.scheme = 1
     }
-    let filters_in_order = config.tail == 0 && !config.tac && (!config.sort || config.filter == .Some(""))
-    let should_stream = if config.filter.is_some() { filters_in_order } else {
-        !config.select1 && !config.exit0 && !config.height.starts_with("~")
-    }
+    let filters_in_order = config.benchmark_ns == 0 && config.tail == 0 && !config.tac && (!config.sort || config.filter == .Some(""))
+    let should_stream = config.filter.is_none() || filters_in_order
     let live = stream.Stream.inactive()
     if should_stream {
         if stream.open(config) is .Some(reader) { live = move reader }
@@ -118,21 +234,47 @@ priv fn run() -> i32 needs { std.os.Libc, search.DelimiterRegex, std.sys.Stdio, 
     if !live.done && config.filter is .Some(query) {
         return stream_filter(mut live, query, config)?
     }
-    let input = if live.done { source.load(config)? } else { source.Input {} }
+    let auto_exit = config.select1 || config.exit0
+    let boot: terminal.BootSource = if config.filter.is_none() && !config.height.starts_with("~") && !auto_exit && !config.sync && std.sys.Stdio.is_tty(0i32) {
+        let command = std.sys.Env.var("FZF_DEFAULT_COMMAND") ?? ""
+        if command.is_empty() { .Walk } else { .Command(shell.command(command, config.with_shell)) }
+    } else {
+        .Buffered
+    }
+    let ingestion_start = if config.benchmark_ns > 0 { std.sys.Clock.now() } else { 0u64 }
+    let input = if live.done && boot is .Buffered { source.load(config)? }
+        else if auto_exit && !live.done { read_until_decided(mut live, mut config) }
+        else { source.Input {} }
+    if live.failed {
+        std.sys.Stdio.eprintln("b4b: could not read standard input")
+        return 2
+    }
     config.source_offset = input.source_offset
     let items = input.items
     if config.filter is .Some(query) {
+        if config.benchmark_ns > 0 {
+            return benchmark(items, query, config, std.sys.Clock.now() - ingestion_start)?
+        }
         let indices = search.rank(items, query, config)
-        return output(input, indices, query, "", config, false)?
+        return output(input, indices, query, "", config, false, [])?
     }
-    if config.select1 || config.exit0 {
+    if auto_exit && live.done {
         let indices = search.rank(items, config.query, config)
         if (config.select1 && indices.len() == 1) || (config.exit0 && indices.is_empty()) {
-            return output(input, indices, config.query, "", config, true)?
+            return output(input, indices, config.query, "", config, true, [])?
         }
     }
     let header = items.slice(0, std.num.min(config.header_lines, items.len()))
-    let selected = terminal.interactive(move input, config, header, mut live)
+    let selected = terminal.interactive(move input, config, header, mut live, boot)
+    if selected.replacement is .Some(command) {
+        return try { process_replace(command)? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("b4b: invalid command arguments")
+                126i32
+            },
+            _ => ?,
+        }
+    }
     if selected.status == 2 {
         let reason = if selected.error.is_empty() { "cannot use the controlling terminal" } else { selected.error.clone() }
         std.sys.Stdio.eprintln("b4b: ${reason}")
@@ -146,11 +288,11 @@ priv fn run() -> i32 needs { std.os.Libc, search.DelimiterRegex, std.sys.Stdio, 
         return 0
     }
     config.source_offset = selected.input.source_offset
-    output(selected.input, selected.indices, selected.query, selected.key, config, true)?
+    output(selected.input, selected.indices, selected.query, selected.key, config, true, selected.printed)?
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, ExitProcess, search.DelimiterRegex } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, ExitProcess, std.mem.Arena, terminal.TtyDevice, win_terminal.WinConsole } {
         let status = try { run()? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("b4b: input/output error")

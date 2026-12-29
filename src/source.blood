@@ -3,11 +3,24 @@ namespace b4b.source
 pub struct Input {
     items: Vec<str> = [],
     source_offset: u64 = 0,
+    ansi_records: Map<u64, str> = Map.new(),
+    ansi_tail: str = "",
 }
 
 priv fn store_record(mut input: Input, index: u64, bytes: [u8], ansi: bool) {
     let row = std.text.from_utf8_lossy(bytes)
     let text = if ansi { b4b.search.strip_ansi(row) } else { row }
+    if ansi {
+        let escape = row.contains("\x1b")
+        if escape || !input.ansi_tail.is_empty() {
+            let styled = "${input.ansi_tail}${row}"
+            input.ansi_records.insert(index, move styled)
+        } else { let _ = input.ansi_records.remove(index) }
+        if escape {
+            let parsed = b4b.ansi.parse(row)
+            input.ansi_tail = b4b.ansi.carry(input.ansi_tail, parsed.events)
+        }
+    }
     if index == input.items.len() { input.items.push(text) }
     else { input.items[index] = text }
 }
@@ -15,6 +28,18 @@ priv fn store_record(mut input: Input, index: u64, bytes: [u8], ansi: bool) {
 pub fn append_record(mut input: Input, bytes: [u8], ansi: bool) {
     let index = input.items.len()
     store_record(mut input, index, bytes, ansi)
+}
+
+pub fn merge(mut input: Input, move records: Input) {
+    let base = input.items.len()
+    for (index, raw) in move std.Map.into_entries(move records.ansi_records) { input.ansi_records.insert(base + index, move raw) }
+    for line in move records.items { input.items.push(move line) }
+    input.ansi_tail = move records.ansi_tail
+}
+
+priv fn copy_record(mut target: Input, source: Input, index: u64) {
+    if source.ansi_records.lookup(index) is .Some(raw) { target.ansi_records.insert(target.items.len(), move raw) }
+    target.items.push(source.items[index].clone())
 }
 
 priv struct Collector {
@@ -41,14 +66,14 @@ priv fn finish(move collector: Collector) -> Input {
     let stored = collector.input.items.len()
     if collector.count == stored { return collector.input }
     let headers = std.num.min(collector.header, stored)
-    let result = Input { source_offset: collector.count - stored }
-    for i in 0..headers { result.items.push(collector.input.items[i].clone()) }
+    let result = Input { source_offset: collector.count - stored, ansi_tail: collector.input.ansi_tail.clone() }
+    for i in 0..headers { copy_record(mut result, collector.input, i) }
     let capacity = stored - headers
     if capacity > 0 {
         let first = (collector.count - headers) % capacity
         for i in 0..capacity {
             let index = headers + (first + i) % capacity
-            result.items.push(collector.input.items[index].clone())
+            copy_record(mut result, collector.input, index)
         }
     }
     result
@@ -73,6 +98,15 @@ priv fn split_chunk(mut collector: Collector, mut pending: std.bytes.Bytes, chun
 
 pub fn records(bytes: [u8], delimiter: u8, ansi: bool) -> Input {
     collect_records(bytes, delimiter, ansi, 0, 0)
+}
+
+pub fn records_following(bytes: [u8], delimiter: u8, ansi: bool, prior: str) -> Input {
+    if prior.is_empty() { return records(bytes, delimiter, ansi) }
+    let collector = Collector { input: Input { ansi_tail: prior.clone() }, header: 0u64, tail: 0u64, ansi }
+    let pending = std.bytes.Bytes.new()
+    split_chunk(mut collector, mut pending, bytes, delimiter)
+    if !pending.is_empty() { append(mut collector, pending) }
+    finish(move collector)
 }
 
 priv fn collect_records(bytes: [u8], delimiter: u8, ansi: bool, header: u64, tail: u64) -> Input {
@@ -103,29 +137,88 @@ priv struct Walk {
     skip: Vec<str>,
 }
 
-priv fn walk(root: str, label: str, settings: Walk, mut ancestors: Set<str>, mut collector: Collector) needs { std.sys.Fs } {
+priv struct WalkFrame {
+    root: str,
+    label: str,
+    resolved: str,
+    entries: Vec<std.sys.DirEntry>,
+    index: u64 = 0,
+}
+
+pub struct Walker {
+    priv roots: Vec<str>,
+    priv settings: Walk,
+    priv stack: Vec<WalkFrame> = [],
+    priv ancestors: Set<str> = Set.new(),
+    priv next_root: u64 = 0,
+    priv ansi: bool = false,
+    done: bool = false,
+}
+
+pub fn Walker.new(config: b4b.options.Config) -> Walker {
+    let flags = config.walker.split(",")
+    let settings = Walk {
+        files: flags.contains("file"), dirs: flags.contains("dir"),
+        hidden: flags.contains("hidden"), follow: flags.contains("follow"), skip: config.walker_skip.split(","),
+    }
+    let roots: Vec<str> = if config.walker_roots.is_empty() { ["."] } else { config.walker_roots.clone() }
+    Walker { roots, settings, ansi: config.ansi }
+}
+
+priv fn enter(mut walker: Walker, root: str, label: str) needs { std.sys.Fs } {
     let resolved = try { Option<str>.Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => Option<str>.None }
     let .Some(path) = resolved else { return }
-    if !ancestors.insert(path.clone()) { return }
-    let listing = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    for entry in listing {
-        if !settings.hidden && (entry.hidden || entry.name.starts_with(".")) { continue }
-        let child_path = std.path.join(root, entry.name)
-        let child_label = if label.is_empty() { entry.name.clone() } else { std.path.join(label, entry.name) }
-        let kind = entry.kind
-        if kind == .Symlink && settings.follow {
-            let target = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child_path))?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
-            if target is .Some(stat) { kind = stat.kind }
+    if !walker.ancestors.insert(path.clone()) { return }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    walker.stack.push(WalkFrame { root: root.clone(), label: label.clone(), resolved: path.clone(), entries })
+}
+
+priv fn walk_step(mut walker: Walker) -> Option<str> needs { std.sys.Fs } {
+    if walker.stack.is_empty() {
+        if walker.next_root >= walker.roots.len() {
+            walker.done = true
+            return .None
         }
-        if kind == .Dir {
-            if settings.skip.contains(entry.name) { continue }
-            if settings.dirs { append(mut collector, "${child_label}/") }
-            walk(child_path, child_label, settings, mut ancestors, mut collector)
-        } else if settings.files && (kind == .File || kind == .Symlink) {
-            append(mut collector, child_label)
-        }
+        let root = walker.roots[walker.next_root].clone()
+        walker.next_root += 1u64
+        enter(mut walker, root, if root == "." { "" } else { root.clone() })
+        return .None
     }
-    let _ = ancestors.remove(path)
+    let top = walker.stack.len() - 1u64
+    let at = walker.stack[top].index
+    if at == walker.stack[top].entries.len() {
+        let .Some(frame) = try { Option<WalkFrame>.Some(walker.stack.pop()?) } catch { std.NotFound { .. } => Option<WalkFrame>.None } else { return .None }
+        let _ = walker.ancestors.remove(frame.resolved)
+        return .None
+    }
+    let entry = walker.stack[top].entries[at].clone()
+    walker.stack[top].index += 1u64
+    if !walker.settings.hidden && (entry.hidden || entry.name.starts_with(".")) { return .None }
+    let root = std.path.join(walker.stack[top].root, entry.name)
+    let parent = walker.stack[top].label
+    let label = if parent.is_empty() { entry.name.clone() } else { std.path.join(parent, entry.name) }
+    let kind = entry.kind
+    if kind == .Symlink && walker.settings.follow {
+        let target = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        if target is .Some(stat) { kind = stat.kind }
+    }
+    if kind == .Dir {
+        if walker.settings.skip.contains(entry.name) { return .None }
+        enter(mut walker, root, label)
+        if walker.settings.dirs { return .Some("${label}/") }
+    } else if walker.settings.files && (kind == .File || kind == .Symlink) {
+        return .Some(label.clone())
+    }
+    .None
+}
+
+pub fn Walker.pump(mut walker: Walker, mut input: Input) -> bool needs { std.sys.Fs } {
+    let original = input.items.len()
+    for _ in 0u64..256u64 {
+        if walker.done { break }
+        if walk_step(mut walker) is .Some(label) { append_record(mut input, label, walker.ansi) }
+    }
+    input.items.len() > original
 }
 
 pub fn load(config: b4b.options.Config) -> Input needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
@@ -138,19 +231,10 @@ pub fn load(config: b4b.options.Config) -> Input needs { std.sys.Stdio, std.sys.
         let output = std.sys.run_bytes(b4b.shell.command(command, config.with_shell), std.u64.MAX)?
         return collect_records(output.stdout, separator, config.ansi, config.header_lines, config.tail)
     }
-    let flags = if config.walker.is_empty() { "file,follow,hidden" } else { config.walker.clone() }
-    let flags = flags.split(",")
-    let skip = if config.walker_skip.is_empty() { ".git,node_modules" } else { config.walker_skip.clone() }
-    let settings = Walk {
-        files: flags.contains("file"), dirs: flags.contains("dir"),
-        hidden: flags.contains("hidden"), follow: flags.contains("follow"), skip: skip.split(","),
-    }
-    let roots: Vec<str> = if config.walker_roots.is_empty() { ["."] } else { config.walker_roots.clone() }
+    let walker = Walker.new(config)
     let collector = Collector { header: config.header_lines, tail: config.tail, ansi: config.ansi }
-    let ancestors = Set.new<str>()
-    for root in roots {
-        let label = if root == "." { "" } else { root.clone() }
-        walk(root, label, settings, mut ancestors, mut collector)
+    while !walker.done {
+        if walk_step(mut walker) is .Some(label) { append(mut collector, label) }
     }
     finish(move collector)
 }
@@ -159,7 +243,11 @@ pub fn cap_input(move input: Input, header: u64, tail: u64) -> Input {
     if tail == 0 || input.items.len() <= std.num.max(header, tail) { return input }
     let capacity = tail - std.num.min(tail, header)
     let start = input.items.len() - capacity
-    let kept = Input { source_offset: input.source_offset + start - header }
+    let kept = Input { source_offset: input.source_offset + start - header, ansi_tail: move input.ansi_tail }
+    for (index, raw) in move std.Map.into_entries(move input.ansi_records) {
+        if index < header { kept.ansi_records.insert(index, move raw) }
+        else if index >= start { kept.ansi_records.insert(index - start + header, move raw) }
+    }
     let index = 0u64
     for item in move input.items {
         if index < header || index >= start { kept.items.push(move item) }

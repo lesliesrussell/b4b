@@ -43,6 +43,51 @@ KEYS
     items. Escape and Ctrl-C cancel. With --multi, Tab and Shift-Tab
     mark or unmark an entry and move the focus.
 
+BINDINGS AND EVENTS
+    Use --bind='KEY:ACTION,KEY:ACTION' to bind keys. Actions are
+    joined with + and run in order. Arguments can use parentheses,
+    a colon followed by the rest of the binding, or bracket delimiters.
+
+        b4b --multi --bind='ctrl-a:select-all,ctrl-d:deselect-all'
+        b4b --bind='start:wait+last,enter:accept-non-empty'
+        b4b --bind='ctrl-r:reload(printf "new\nother\n")'
+
+    Bind start, load, change, result, result-final, focus, multi,
+    resize, one, zero, or every(SECONDS) to react to picker events.
+    Use wait after a query change to defer further actions until the
+    current input has been searched.
+
+    reload replaces the candidate stream. reload-sync keeps the old
+    list visible until the replacement is ready. execute opens a
+    child command, execute-silent runs it without terminal output,
+    and become uses the command as the selected result. transform
+    runs a command that prints another action chain. The bg-transform
+    variants leave the picker available while the command runs.
+
+PREVIEW AND COMMANDS
+    {} expands to the current record. {2} selects field two and {n}
+    supplies the original ordinal. {+} supplies marked items and {*}
+    supplies all matches. {q} supplies the query. Prefix a field with
+    s to retain whitespace, f to write the values to a temporary file,
+    or r to request unquoted substitution. Prefix an opening brace with
+    backslash to pass the placeholder through to another action.
+
+        b4b --preview='printf "%s\n" {}' --preview-window='right,40%,wrap'
+        b4b --multi --bind='ctrl-y:execute-silent(clipboard-tool < {+f})'
+
+    Preview commands receive FZF_PREVIEW_LINES, FZF_PREVIEW_COLUMNS,
+    FZF_PREVIEW_TOP, and FZF_PREVIEW_LEFT. Query, match count, focus,
+    and selection are exposed through FZF_QUERY, FZF_MATCH_COUNT,
+    FZF_POS, and FZF_SELECT_COUNT.
+
+HTTP CONTROL
+    --listen starts a local API. GET / returns current state as JSON.
+    Append ?offset=N&limit=M to page through matches and selections.
+    POST a binding action such as change-query(text)+first to control
+    the picker. Read the chosen endpoint from FZF_PORT or FZF_SOCK in
+    a child command. Non-loopback addresses require FZF_API_KEY.
+    Send the key in the X-API-Key header.
+
 EXIT STATUS
     0   Accepted a record or printed a successful result
     1   No matching record

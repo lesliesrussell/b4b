@@ -1,0 +1,732 @@
+namespace b4b.delimiter
+
+priv const UNBOUNDED: u64 = std.u64.MAX
+priv const CASE_FOLD: u32 = 1
+priv const DOT_ALL: u32 = 2
+priv const MULTILINE: u32 = 4
+priv const UNGREEDY: u32 = 8
+
+@derive(Copy)
+priv struct Span { first: u32, last: u32 }
+
+priv enum ClassRule {
+    Span(Span),
+    Property(str),
+    Builtin(str),
+}
+
+priv struct Member {
+    rule: ClassRule,
+    inverse: bool = false,
+}
+
+priv struct CharacterClass {
+    members: Vec<Member>,
+    inverse: bool = false,
+    folded: bool = false,
+}
+
+@derive(Copy, std.Eq)
+priv enum Boundary { Start, End, LineStart, LineEnd, Word, NotWord }
+
+priv enum Node {
+    Empty,
+    Literal { scalar: u32, folded: bool },
+    Dot { newline: bool },
+    Character(u64),
+    Anchor(Boundary),
+    Sequence(Vec<u64>),
+    Alternatives(Vec<u64>),
+    Repeat { child: u64, minimum: u64, maximum: u64, greedy: bool },
+}
+
+priv struct Parser {
+    chars: Vec<u32>,
+    at: u64 = 0,
+    flags: u32 = 0,
+    valid: bool = true,
+    depth: u64 = 0,
+    nodes: Vec<Node> = Vec.new(),
+    classes: Vec<CharacterClass> = Vec.new(),
+}
+
+priv fn peek(p: Parser) -> u32 {
+    if p.at < p.chars.len() { p.chars[p.at] } else { std.u32.MAX }
+}
+
+priv fn read(mut p: Parser) -> u32 {
+    let scalar = peek(p)
+    if p.at < p.chars.len() { p.at += 1 }
+    scalar
+}
+
+priv fn take(mut p: Parser, scalar: u32) -> bool {
+    if peek(p) != scalar { return false }
+    p.at += 1
+    true
+}
+
+priv fn add(mut p: Parser, move node: Node) -> u64 {
+    let at = p.nodes.len()
+    p.nodes.push(move node)
+    at
+}
+
+priv fn invalid(mut p: Parser) -> u64 {
+    p.valid = false
+    add(mut p, .Empty)
+}
+
+priv fn has_flag(p: Parser, flag: u32) -> bool { (p.flags & flag) != 0 }
+
+priv fn atom_class(mut p: Parser, move members: Vec<Member>, inverse: bool) -> u64 {
+    let class_id = p.classes.len()
+    let folded = has_flag(p, CASE_FOLD)
+    p.classes.push(CharacterClass { members, inverse, folded })
+    add(mut p, .Character(class_id))
+}
+
+priv fn scalar_member(value: u32) -> Member {
+    Member { rule: .Span(Span { first: value, last: value }) }
+}
+
+priv fn singleton(rule: ClassRule) -> Option<u32> {
+    if rule is .Span(span) && span.first == span.last { .Some(span.first) } else { .None }
+}
+
+priv fn hex_digit(scalar: u32) -> Option<u32> {
+    if scalar >= 48 && scalar <= 57 { return .Some(scalar - 48) }
+    if scalar >= 65 && scalar <= 70 { return .Some(scalar - 55) }
+    if scalar >= 97 && scalar <= 102 { return .Some(scalar - 87) }
+    .None
+}
+
+priv fn hex_escape(mut p: Parser) -> Option<u32> {
+    let braced = take(mut p, 123)
+    let value = 0u32
+    let count = 0u64
+    while braced || count < 2 {
+        let .Some(digit) = hex_digit(peek(p)) else { break }
+        if value > 0x10ffff / 16 { return .None }
+        p.at += 1
+        value = value * 16 + digit
+        count += 1
+    }
+    if braced {
+        if count == 0 || !take(mut p, 125) { return .None }
+    } else if count != 2 { return .None }
+    if value > 0x10ffff { return .None }
+    .Some(value)
+}
+
+priv fn escaped_character(mut p: Parser, scalar: u32) -> Option<u32> {
+    match scalar {
+        97 => .Some(7u32),
+        102 => .Some(12u32),
+        116 => .Some(9u32),
+        110 => .Some(10u32),
+        114 => .Some(13u32),
+        118 => .Some(11u32),
+        120 => hex_escape(mut p),
+        _ => {
+            if scalar >= 48 && scalar <= 55 {
+                let value = scalar - 48
+                let count = 1u64
+                while count < 3 && peek(p) >= 48 && peek(p) <= 55 {
+                    value = value * 8 + read(mut p) - 48
+                    count += 1
+                }
+                if count >= 2 || scalar == 48 { return .Some(value) }
+            } else if scalar < 128 && !ascii_word(scalar) {
+                return .Some(scalar)
+            }
+            .None
+        },
+    }
+}
+
+priv fn ascii_word(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn escaped_member(mut p: Parser, scalar: u32) -> Option<Member> {
+    let builtin = match scalar {
+        100 | 68 => "digit",
+        115 | 83 => "perl-space",
+        119 | 87 => "word",
+        _ => "",
+    }
+    if !builtin.is_empty() {
+        return .Some(Member { rule: .Builtin(builtin), inverse: scalar < 97 })
+    }
+    if scalar == 112 || scalar == 80 {
+        let braced = take(mut p, 123)
+        let invert = braced && take(mut p, 94)
+        let name = ""
+        if braced {
+            while peek(p) != 125 && peek(p) < 128 {
+                let ch = read(mut p)
+                if ch != 95 && ch != 45 && ch != 32 { std.text.push_char(mut name, std.text.Char(ch)) }
+            }
+            if !take(mut p, 125) { return .None }
+        } else {
+            let ch = read(mut p)
+            if ch >= 128 { return .None }
+            std.text.push_char(mut name, std.text.Char(ch))
+        }
+        let .Some(table) = b4b.delimiter_unicode.property(name.lower()) else { return .None }
+        return .Some(Member { rule: .Property(table), inverse: (scalar == 80) != invert })
+    }
+    if escaped_character(mut p, scalar) is .Some(value) { return .Some(scalar_member(value)) }
+    .None
+}
+
+priv fn builtin_class(name: str) -> bool {
+    match name {
+        "alnum" | "alpha" | "ascii" | "blank" | "cntrl" | "digit" | "graph" | "lower" |
+        "print" | "punct" | "space" | "upper" | "word" | "xdigit" => true,
+        _ => false,
+    }
+}
+
+priv fn class_member(mut p: Parser) -> Option<Member> {
+    let c = read(mut p)
+    if c == 92 {
+        let code = read(mut p)
+        return escaped_member(mut p, code)
+    }
+    if c == 91 && take(mut p, 58) {
+        let inverse = take(mut p, 94)
+        let name = ""
+        while peek(p) >= 97 && peek(p) <= 122 { std.text.push_char(mut name, std.text.Char(read(mut p))) }
+        if take(mut p, 58) && take(mut p, 93) && builtin_class(name) {
+            return .Some(Member { rule: .Builtin(name), inverse })
+        }
+        return .None
+    }
+    if c == std.u32.MAX { return .None }
+    .Some(scalar_member(c))
+}
+
+priv fn character_class(mut p: Parser) -> u64 {
+    let inverse = take(mut p, 94)
+    let members = Vec.new<Member>()
+    loop {
+        if !members.is_empty() && take(mut p, 93) { break }
+        let .Some(first) = class_member(mut p) else { return invalid(mut p) }
+        if singleton(first.rule) is .Some(low) && p.at + 1 < p.chars.len() &&
+            peek(p) == 45 && p.chars[p.at + 1] != 93 {
+            p.at += 1
+            let .Some(last) = class_member(mut p) else { return invalid(mut p) }
+            let .Some(high) = singleton(last.rule) else { return invalid(mut p) }
+            if low > high { return invalid(mut p) }
+            members.push(Member { rule: .Span(Span { first: low, last: high }) })
+        } else {
+            members.push(first)
+        }
+    }
+    atom_class(mut p, move members, inverse)
+}
+
+priv fn flags(mut p: Parser) -> bool {
+    let minus = false
+    let seen = false
+    loop {
+        if peek(p) == 45 {
+            if minus { return false }
+            minus = true
+            seen = false
+            p.at += 1
+            continue
+        }
+        let flag = match peek(p) {
+            105 => CASE_FOLD,
+            115 => DOT_ALL,
+            109 => MULTILINE,
+            85 => UNGREEDY,
+            _ => 0u32,
+        }
+        if flag == 0 { return seen }
+        if minus { p.flags &= ~flag } else { p.flags |= flag }
+        p.at += 1
+        seen = true
+    }
+}
+
+priv fn group(mut p: Parser) -> u64 {
+    if p.depth == 256 { return invalid(mut p) }
+    let saved = p.flags
+    if take(mut p, 63) {
+        let first = peek(p)
+        if first == 80 && p.at + 1 < p.chars.len() && p.chars[p.at + 1] == 60 {
+            p.at += 1
+        }
+        if take(mut p, 60) {
+            let start = p.at
+            while ascii_word(peek(p)) { p.at += 1 }
+            if p.at == start || !take(mut p, 62) { return invalid(mut p) }
+        } else if !take(mut p, 58) {
+            if !flags(mut p) { return invalid(mut p) }
+            if take(mut p, 41) { return add(mut p, .Empty) }
+            if !take(mut p, 58) { return invalid(mut p) }
+        }
+    }
+    p.depth += 1
+    let inner = alternative(mut p)
+    p.depth -= 1
+    p.flags = saved
+    if !take(mut p, 41) { return invalid(mut p) }
+    inner
+}
+
+priv fn atom(mut p: Parser) -> u64 {
+    let scalar = read(mut p)
+    let folded = has_flag(p, CASE_FOLD)
+    match scalar {
+        40 => group(mut p),
+        91 => character_class(mut p),
+        46 => { let newline = has_flag(p, DOT_ALL); add(mut p, .Dot { newline }) },
+        94 => { let kind = if has_flag(p, MULTILINE) { Boundary.LineStart } else { Boundary.Start }; add(mut p, .Anchor(kind)) },
+        36 => { let kind = if has_flag(p, MULTILINE) { Boundary.LineEnd } else { Boundary.End }; add(mut p, .Anchor(kind)) },
+        92 => {
+            let escape = read(mut p)
+            let boundary: Option<Boundary> = match escape {
+                65 => Option<Boundary>.Some(.Start),
+                122 => .Some(.End),
+                98 => .Some(.Word),
+                66 => .Some(.NotWord),
+                _ => .None,
+            }
+            if boundary is .Some(kind) { return add(mut p, .Anchor(kind)) }
+            let .Some(member) = escaped_member(mut p, escape) else { return invalid(mut p) }
+            if singleton(member.rule) is .Some(value) {
+                return add(mut p, .Literal { scalar: value, folded })
+            }
+            let members: Vec<Member> = [member]
+            atom_class(mut p, move members, false)
+        },
+        42 | 43 | 63 => invalid(mut p),
+        _ => add(mut p, .Literal { scalar, folded }),
+    }
+}
+
+priv fn count(mut p: Parser) -> Option<u64> {
+    let start = p.at
+    if peek(p) == 48 && start + 1 < p.chars.len() && p.chars[start + 1] >= 48 && p.chars[start + 1] <= 57 {
+        return .None
+    }
+    let value = 0u64
+    while peek(p) >= 48 && peek(p) <= 57 {
+        value = std.num.min(value * 10 + (read(mut p) - 48).to_u64(), 1_001u64)
+    }
+    if p.at > start { .Some(value) } else { .None }
+}
+
+priv fn quantifier(mut p: Parser) -> Option<(u64, u64)> {
+    if take(mut p, 42) { return .Some((0u64, UNBOUNDED)) }
+    if take(mut p, 43) { return .Some((1u64, UNBOUNDED)) }
+    if take(mut p, 63) { return .Some((0u64, 1u64)) }
+    let start = p.at
+    if !take(mut p, 123) { return .None }
+    let .Some(minimum) = count(mut p) else { p.at = start; return .None }
+    let maximum = if take(mut p, 44) { count(mut p) ?? UNBOUNDED } else { minimum }
+    if !take(mut p, 125) { p.at = start; return .None }
+    if minimum > maximum || minimum > 1_000 || (maximum != UNBOUNDED && maximum > 1_000) {
+        p.valid = false
+    }
+    .Some((minimum, maximum))
+}
+
+priv fn sequence(mut p: Parser) -> u64 {
+    let parts = Vec.new<u64>()
+    while p.valid && p.at < p.chars.len() && peek(p) != 41 && peek(p) != 124 {
+        let child = atom(mut p)
+        if quantifier(mut p) is .Some((minimum, maximum)) {
+            let lazy = take(mut p, 63)
+            let greedy = lazy == has_flag(p, UNGREEDY)
+            let wrapped = add(mut p, .Repeat { child, minimum, maximum, greedy })
+            parts.push(wrapped)
+        } else {
+            parts.push(child)
+        }
+    }
+    if parts.is_empty() { return add(mut p, .Empty) }
+    if parts.len() == 1 { return parts[0] }
+    add(mut p, .Sequence(move parts))
+}
+
+priv fn alternative(mut p: Parser) -> u64 {
+    let first = sequence(mut p)
+    if !take(mut p, 124) { return first }
+    let parts: Vec<u64> = [first]
+    loop {
+        let child = sequence(mut p)
+        parts.push(child)
+        if !take(mut p, 124) { break }
+    }
+    add(mut p, .Alternatives(move parts))
+}
+
+priv fn unquote(pattern: str) -> str {
+    let out = ""
+    let quoted = false
+    let at = 0u64
+    while at < pattern.len() {
+        let scalar = std.text.decode_char(pattern, at)
+        let next = at + scalar.len
+        if scalar.c == 92 && next < pattern.len() {
+            let escaped = std.text.decode_char(pattern, next)
+            if (!quoted && escaped.c == 81) || (quoted && escaped.c == 69) {
+                quoted = !quoted
+                at = next + escaped.len
+                continue
+            }
+            if !quoted {
+                out.push(pattern[at..next + escaped.len])
+                at = next + escaped.len
+                continue
+            }
+        }
+        if quoted {
+            out.push("\\x{")
+            out.push(std.text.fmt_hex_u64(scalar.c.to_u64(), 1))
+            out.push("}")
+        } else {
+            out.push(pattern[at..next])
+        }
+        at = next
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Op {
+    Literal { scalar: u32, folded: bool },
+    Dot { newline: bool },
+    Character(u64),
+    Anchor(Boundary),
+    Fork { preferred: u64, alternate: u64 },
+    Jump(u64),
+    Accept,
+}
+
+pub struct Regex {
+    priv code: Vec<Op>,
+    priv classes: Vec<CharacterClass>,
+}
+
+priv fn emit(mut code: Vec<Op>, op: Op) -> u64 {
+    let at = code.len()
+    code.push(op)
+    at
+}
+
+priv fn ordered_fork(body: u64, next: u64, greedy: bool) -> Op {
+    if greedy { .Fork { preferred: body, alternate: next } }
+    else { .Fork { preferred: next, alternate: body } }
+}
+
+priv fn can_match_empty(nodes: Vec<Node>, index: u64) -> bool {
+    match nodes[index] {
+        .Empty | .Anchor(_) => true,
+        .Sequence(parts) => {
+            for child in parts { if !can_match_empty(nodes, child) { return false } }
+            true
+        },
+        .Alternatives(parts) => {
+            for child in parts { if can_match_empty(nodes, child) { return true } }
+            false
+        },
+        .Repeat { child, minimum, .. } => minimum == 0 || can_match_empty(nodes, child),
+        _ => false,
+    }
+}
+
+priv fn compile_node(mut code: Vec<Op>, nodes: Vec<Node>, index: u64) -> bool {
+    if code.len() > 30_000 { return false }
+    match nodes[index] {
+        .Empty => (),
+        .Literal { scalar, folded } => { code.push(.Literal { scalar, folded }) },
+        .Dot { newline } => { code.push(.Dot { newline }) },
+        .Character(id) => { code.push(.Character(id)) },
+        .Anchor(boundary) => { code.push(.Anchor(boundary)) },
+        .Sequence(parts) => {
+            for child in parts { if !compile_node(mut code, nodes, child) { return false } }
+        },
+        .Alternatives(parts) => {
+            let jumps = Vec.new<u64>()
+            for i in 0..parts.len() - 1 {
+                let split = emit(mut code, .Accept)
+                if !compile_node(mut code, nodes, parts[i]) { return false }
+                let jump = emit(mut code, .Accept)
+                jumps.push(jump)
+                code[split] = .Fork { preferred: split + 1, alternate: jump + 1 }
+            }
+            if !compile_node(mut code, nodes, parts[parts.len() - 1]) { return false }
+            let end = code.len()
+            for jump in jumps { code[jump] = .Jump(end) }
+        },
+        .Repeat { child, minimum, maximum, greedy } => {
+            if maximum == UNBOUNDED {
+                if minimum > 0 {
+                    for _ in 1..minimum { if !compile_node(mut code, nodes, child) { return false } }
+                    let body = code.len()
+                    if !compile_node(mut code, nodes, child) { return false }
+                    let exit = code.len() + 1
+                    code.push(ordered_fork(body, exit, greedy))
+                } else {
+                    let fork = emit(mut code, .Accept)
+                    if !compile_node(mut code, nodes, child) { return false }
+                    let exit = code.len() + 1
+                    // A nullable star needs two choices to keep an empty
+                    // iteration ahead of less-preferred consuming branches.
+                    if can_match_empty(nodes, child) {
+                        code.push(ordered_fork(fork + 1, exit, greedy))
+                    } else {
+                        code.push(.Jump(fork))
+                    }
+                    code[fork] = ordered_fork(fork + 1, exit, greedy)
+                }
+            } else {
+                for _ in 0..minimum { if !compile_node(mut code, nodes, child) { return false } }
+                let forks = Vec.new<u64>()
+                for _ in minimum..maximum {
+                    let fork = emit(mut code, .Accept)
+                    forks.push(fork)
+                    if !compile_node(mut code, nodes, child) { return false }
+                }
+                let end = code.len()
+                for fork in forks { code[fork] = ordered_fork(fork + 1, end, greedy) }
+            }
+        },
+    }
+    true
+}
+
+pub fn compile(pattern: str) -> Option<Regex> {
+    let expanded = if pattern.contains("\\Q") { unquote(pattern) } else { pattern.clone() }
+    let chars = Vec.new<u32>()
+    for scalar in expanded.chars() { chars.push(codepoint(scalar)) }
+    let parser = Parser { chars }
+    let root = alternative(mut parser)
+    if !parser.valid || parser.at != parser.chars.len() { return .None }
+    let code = Vec.new<Op>()
+    if !compile_node(mut code, parser.nodes, root) { return .None }
+    code.push(.Accept)
+    .Some(Regex { code, classes: parser.classes })
+}
+
+priv fn builtin_fits(name: str, scalar: u32) -> bool {
+    let digit = scalar >= 48 && scalar <= 57
+    let lower = scalar >= 97 && scalar <= 122
+    let upper = scalar >= 65 && scalar <= 90
+    let alpha = lower || upper
+    let graph = scalar >= 33 && scalar <= 126
+    match name {
+        "alnum" => digit || alpha,
+        "alpha" => alpha,
+        "ascii" => scalar < 128,
+        "blank" => scalar == 9 || scalar == 32,
+        "cntrl" => scalar < 32 || scalar == 127,
+        "digit" => digit,
+        "graph" => graph,
+        "lower" => lower,
+        "print" => graph || scalar == 32,
+        "punct" => graph && !alpha && !digit,
+        "space" => (scalar >= 9 && scalar <= 13) || scalar == 32,
+        "perl-space" => ((scalar >= 9 && scalar <= 13) && scalar != 11) || scalar == 32,
+        "upper" => upper,
+        "word" => alpha || digit || scalar == 95,
+        "xdigit" => hex_digit(scalar).is_some(),
+        _ => false,
+    }
+}
+
+priv fn read_hex(table: str, start: u64) -> u32 {
+    let result = 0u32
+    for i in start..start + 6 {
+        let value = table.byte(i).to_u32()
+        result = result * 16 + (if value >= 97 { value - 87 } else { value - 48 })
+    }
+    result
+}
+
+pub fn contains_scalar(table: str, scalar: u32) -> bool {
+    let low = 0u64
+    let high = table.len() / 12
+    while low < high {
+        let mid = low + (high - low) / 2
+        let row = mid * 12
+        let first = read_hex(table, row)
+        let last = read_hex(table, row + 6)
+        if scalar < first { high = mid }
+        else if scalar > last { low = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn codepoint(c: std.text.Char) -> u32 {
+    let value: u32 = c
+    value
+}
+
+priv fn fold(scalar: u32) -> u32 {
+    if scalar < 128 {
+        if scalar >= 97 && scalar <= 122 { return scalar - 32 }
+        return scalar
+    }
+    let table = b4b.delimiter_unicode.FOLD_KEYS
+    let low = 0u64
+    let high = table.len() / 12
+    while low < high {
+        let mid = low + (high - low) / 2
+        let row = mid * 12
+        let value = read_hex(table, row)
+        if scalar < value { high = mid }
+        else if scalar > value { low = mid + 1 }
+        else { return read_hex(table, row + 6) }
+    }
+    scalar
+}
+
+priv fn raw_fits(rule: ClassRule, scalar: u32) -> bool {
+    match rule {
+        .Span(span) => scalar >= span.first && scalar <= span.last,
+        .Property(table) => contains_scalar(table, scalar),
+        .Builtin(name) => builtin_fits(name, scalar),
+    }
+}
+
+priv fn rule_fits(rule: ClassRule, scalar: u32, folded: bool) -> bool {
+    if raw_fits(rule, scalar) { return true }
+    if !folded { return false }
+    let key = fold(scalar)
+    if key != scalar && raw_fits(rule, key) { return true }
+    let table = b4b.delimiter_unicode.FOLD_ALIASES
+    let low = 0u64
+    let high = table.len() / 12
+    while low < high {
+        let mid = low + (high - low) / 2
+        if read_hex(table, mid * 12) < key { low = mid + 1 } else { high = mid }
+    }
+    while low < table.len() / 12 && read_hex(table, low * 12) == key {
+        let alias = read_hex(table, low * 12 + 6)
+        if raw_fits(rule, alias) { return true }
+        low += 1
+    }
+    false
+}
+
+priv fn class_fits(class_def: CharacterClass, scalar: u32) -> bool {
+    for member in class_def.members {
+        if rule_fits(member.rule, scalar, class_def.folded) != member.inverse { return !class_def.inverse }
+    }
+    class_def.inverse
+}
+
+priv fn at_boundary(kind: Boundary, before: u32, after: u32) -> bool {
+    match kind {
+        .Start => before == std.u32.MAX,
+        .End => after == std.u32.MAX,
+        .LineStart => before == std.u32.MAX || before == 10,
+        .LineEnd => after == std.u32.MAX || after == 10,
+        .Word => ascii_word(before) != ascii_word(after),
+        .NotWord => ascii_word(before) == ascii_word(after),
+    }
+}
+
+@derive(Copy)
+priv struct Thread { pc: u64, start: u64 }
+
+@derive(Copy)
+pub struct Match { pub start: u64, pub end: u64 }
+
+priv fn enqueue(regex: Regex, seed: Thread, mut threads: Vec<Thread>, mut seen: Vec<bool>,
+                mut todo: Vec<Thread>, before: u32, after: u32) {
+    todo.push(seed)
+    while !todo.is_empty() {
+        let thread = todo.pop() ?? seed
+        if seen[thread.pc] { continue }
+        seen[thread.pc] = true
+        match regex.code[thread.pc] {
+            .Fork { preferred, alternate } => {
+                todo.push(Thread { pc: alternate, start: thread.start })
+                todo.push(Thread { pc: preferred, start: thread.start })
+            },
+            .Jump(pc) => { todo.push(Thread { pc, start: thread.start }) },
+            .Anchor(boundary) => {
+                if at_boundary(boundary, before, after) {
+                    todo.push(Thread { pc: thread.pc + 1, start: thread.start })
+                }
+            },
+            _ => { threads.push(thread) },
+        }
+    }
+}
+
+pub struct SearchScratch {
+    priv current: Vec<Thread>,
+    priv next: Vec<Thread>,
+    priv seeds: Vec<Thread>,
+    priv todo: Vec<Thread>,
+    priv seen: Vec<bool>,
+}
+
+pub fn scratch(regex: Regex) -> SearchScratch {
+    let capacity = regex.code.len()
+    SearchScratch {
+        current: Vec.with_capacity<Thread>(capacity),
+        next: Vec.with_capacity<Thread>(capacity),
+        seeds: Vec.with_capacity<Thread>(capacity),
+        todo: Vec.with_capacity<Thread>(capacity),
+        seen: Vec.filled<bool>(capacity, false),
+    }
+}
+
+pub fn find_next(regex: Regex, text: str, start: u64, mut work: SearchScratch) -> Option<Match> {
+    if start > text.len() { return .None }
+    if work.seen.len() != regex.code.len() { work.seen = Vec.filled<bool>(regex.code.len(), false) }
+    work.current.clear()
+    work.next.clear()
+    work.seeds.clear()
+    work.todo.clear()
+    let result: Option<Match> = .None
+    let at = start
+    let before = if start == 0 { std.u32.MAX } else { text.byte(start - 1).to_u32() }
+    loop {
+        let scalar = std.u32.MAX
+        let stride = 0u64
+        if at < text.len() {
+            let decoded = std.text.decode_char(text, at)
+            scalar = codepoint(decoded.c)
+            stride = decoded.len
+        }
+        for value in mut work.seen { value = false }
+        for seed in work.seeds {
+            enqueue(regex, seed, mut work.current, mut work.seen, mut work.todo, before, scalar)
+        }
+        if result.is_none() {
+            enqueue(regex, Thread { pc: 0, start: at }, mut work.current, mut work.seen, mut work.todo, before, scalar)
+        }
+        for thread in work.current {
+            let matched = match regex.code[thread.pc] {
+                .Accept => { result = .Some(Match { start: thread.start, end: at }); break },
+                .Literal { scalar: literal, folded } => {
+                    scalar == literal || (scalar != std.u32.MAX && folded && fold(scalar) == fold(literal))
+                },
+                .Dot { newline } => scalar != std.u32.MAX && (newline || scalar != 10),
+                .Character(id) => scalar != std.u32.MAX && class_fits(regex.classes[id], scalar),
+                _ => false,
+            }
+            if matched { work.next.push(Thread { pc: thread.pc + 1, start: thread.start }) }
+        }
+        if at == text.len() || (result.is_some() && work.next.is_empty()) { return result }
+        before = scalar
+        at += stride
+        work.current.clear()
+        work.seeds.clear()
+        for seed in work.next { work.seeds.push(seed) }
+        work.next.clear()
+    }
+}

@@ -17,6 +17,7 @@ pub fn Stream.inactive() -> Stream {
 }
 
 priv fn file_flags(command: i32, value: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
     loop {
         let attempt: std.os.Attempt<i32> = try {
             .Done(std.os.Libc.fcntl(STDIN, command, value)?)
@@ -29,7 +30,10 @@ priv fn file_flags(command: i32, value: i32) -> i32 needs { std.os.Libc } fails 
 
 pub fn open(config: b4b.options.Config) -> Option<Stream> needs { std.os.Libc, std.sys.Stdio } {
     if config.sync || std.sys.Stdio.is_tty(STDIN) { return .None }
-    if std.os.target() != .MacOs && std.os.target() != .Linux { return .None }
+    if std.os.target() is .Windows {
+        let delimiter = if config.read0 { 0u8 } else { 10u8 }
+        return .Some(Stream { done: false, failed: false, original_flags: .None, delimiter, ansi: config.ansi, pending: std.bytes.Bytes.new() })
+    }
     let flags = try { file_flags(std.os.F_GETFL, 0)? } catch { std.os.Errno { .. } => { return .None } }
     let original_flags: Option<i32> = .None
     if (flags & std.os.O_NONBLOCK) == 0 {
@@ -84,12 +88,17 @@ priv fn finish(mut stream: Stream, mut input: b4b.source.Input, failed: bool) ne
 
 // Borrow stdin for the duration of each poll. Ownership remains with the
 // process, so closing a Stream restores its flags without closing fd 0.
-pub fn pump(mut stream: Stream, mut input: b4b.source.Input) -> bool needs { std.os.Libc } {
+pub fn pump(mut stream: Stream, mut input: b4b.source.Input) -> bool needs { std.os.Libc, b4b.win_terminal.WinConsole } {
     if stream.done { return false }
     let before = input.items.len()
     let fd = std.os.from_raw(STDIN)
     let buf: [u8; 32_768] = [0; 32_768]
     for _ in 0..CHUNKS_PER_PUMP {
+        if std.os.target() is .Windows {
+            let readiness = b4b.win_terminal.stdin_ready()
+            if readiness < 0i32 { finish(mut stream, mut input, false); break }
+            if readiness == 0i32 { break }
+        }
         let count = try { std.os.read(fd, mut buf)?.to_i64() } catch {
             std.os.Errno { code } => {
                 if code != std.os.EAGAIN { finish(mut stream, mut input, true) }

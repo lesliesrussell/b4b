@@ -33,6 +33,8 @@ pub fn valid_range(value: str) -> bool {
             (!limits[0].is_empty() && !field_index(limits[0])) ||
             (!limits[1].is_empty() && !field_index(limits[1])) {
             return false
+        } else if limits[0].starts_with("-") && !limits[1].is_empty() && !limits[1].starts_with("-") {
+            return false
         }
     }
     true
