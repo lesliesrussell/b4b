@@ -1,0 +1,423 @@
+namespace b4b.listener
+
+priv const CLIENT_LIMIT: u64 = 16
+priv const HEADER_LIMIT: u64 = 8_192
+priv const BODY_LIMIT: u64 = 65_536
+priv const RESPONSE_LIMIT: u64 = 4_194_304
+priv const CLIENT_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv struct Client {
+    raw: i32
+    touched: u64
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    written: u64
+}
+
+pub struct Listener {
+    pub port: u64
+    pub path: str
+    priv raw: i32
+    priv key: str
+    priv dev: u64
+    priv ino: u64
+    priv clients: Vec<Client>
+}
+
+pub fn Listener.inactive() -> Listener {
+    Listener { raw: -1, key: "", dev: 0, ino: 0, path: "", port: 0, clients: [] }
+}
+
+priv fn discard_socket_path(path: str, dev: u64, ino: u64) needs { std.os.Libc } {
+    let meta = try { std.os.lstat(path)? } catch { std.os.Errno { .. } => { return } }
+    if std.sys.stat_dev(meta) == dev && std.sys.stat_ino(meta) == ino {
+        std.os.unlink_quiet(path)
+    }
+}
+
+priv fn open_unix(path: str, key: str) -> Listener needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_listen_with_mode(path, 16, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    let meta = std.os.lstat(path)?
+    let dev = std.sys.stat_dev(meta)
+    let ino = std.sys.stat_ino(meta)
+    errdefer discard_socket_path(path, dev, ino)
+    std.os.set_nonblocking(fd)?
+    Listener { raw: std.os.into_raw(move fd), key: key.clone(), dev, ino, path: path.clone(), port: 0, clients: [] }
+}
+
+priv fn open_tcp(address: std.sys.SocketAddr, key: str) -> Listener needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.tcp_listen_with(address, .{ backlog: 16 })?
+    errdefer std.os.close_quiet(move fd)
+    std.os.set_nonblocking(fd)?
+    let port = std.os.port_of(fd)?.to_u64()
+    Listener { raw: std.os.into_raw(move fd), key: key.clone(), dev: 0, ino: 0, path: "", port, clients: [] }
+}
+
+pub fn open(address: str, api_key: str) -> Result<Listener, str> needs { std.os.Libc } {
+    if address.ends_with(".sock") {
+        return try { .Ok(open_unix(address, api_key)?) } catch {
+            std.os.Errno { code } => .Err("could not listen on $address (errno $code)")
+        }
+    }
+    let colon = address.rfind(":") ?? address.len()
+    let host = if colon == address.len() { "" } else { address[0..colon].clone() }
+    let port_text = if colon == address.len() { address.clone() } else { address[colon + 1..address.len()].clone() }
+    let port: u64 = if port_text.is_empty() { 0 } else {
+        try { std.num.parse_u64(port_text)? } catch { _ => { return .Err("invalid listen port: $port_text") } }
+    }
+    if port > 65_535 { return .Err("invalid listen port: $port_text") }
+    let endpoint = match host {
+        "" | "localhost" | "127.0.0.1" => std.sys.SocketAddr.localhost(port.to_u16()),
+        "[::1]" => std.sys.SocketAddr.localhost_v6(port.to_u16()),
+        _ => { return .Err("listen address must be localhost or a .sock path") },
+    }
+    try { .Ok(open_tcp(endpoint, api_key)?) } catch {
+        std.os.Errno { code } => .Err("could not listen on $address (errno $code)")
+    }
+}
+
+pub fn close(move server: Listener) needs { std.os.Libc } {
+    if server.raw < 0 { return }
+    std.os.close_quiet(move std.os.from_raw(server.raw))
+    for client in server.clients {
+        std.os.close_quiet(move std.os.from_raw(client.raw))
+    }
+    if !server.path.is_empty() { discard_socket_path(server.path, server.dev, server.ino) }
+}
+
+priv struct Request {
+    method: str
+    target: str
+    host: str
+    origin: str
+    api_key: str
+    content_length: u64
+}
+
+priv fn parse_request(head: str) -> Option<Request> {
+    let lines = head.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || (parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1") { return .None }
+    if !parts[1].starts_with("/") { return .None }
+    let request = Request {
+        method: parts[0].clone(), target: parts[1].clone(), host: "", origin: "", api_key: "", content_length: 0,
+    }
+    let seen_length = false
+    let seen_host = false
+    let seen_origin = false
+    let seen_key = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? line.len()
+        if colon == 0 || colon == line.len() { return .None }
+        let name = line[0..colon]
+        let val = line[colon + 1..line.len()].trim()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            if seen_length { return .None }
+            let len = try { std.num.parse_u64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+            request.content_length = len
+            seen_length = true
+        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            return .None
+        } else if std.text.eq_ignore_ascii_case(name, "host") {
+            if seen_host { return .None }
+            request.host = val.clone()
+            seen_host = true
+        } else if std.text.eq_ignore_ascii_case(name, "origin") {
+            if seen_origin { return .None }
+            request.origin = val.clone()
+            seen_origin = true
+        } else if std.text.eq_ignore_ascii_case(name, "x-api-key") {
+            if seen_key { return .None }
+            request.api_key = val.clone()
+            seen_key = true
+        }
+    }
+    if parts[2] == "HTTP/1.1" && !seen_host { return .None }
+    .Some(request)
+}
+
+priv fn key_matches(required: str, actual: str) -> bool {
+    if required.is_empty() { return true }
+    if required.len() != actual.len() { return false }
+    let bits: u8 = 0
+    for at in 0..required.len() { bits = bits | (required.byte(at) ^ actual.byte(at)) }
+    bits == 0
+}
+
+priv fn local_host(host: str, port: u64) -> bool {
+    host.is_empty() || std.text.eq_ignore_ascii_case(host, "localhost")
+        || std.text.eq_ignore_ascii_case(host, "localhost:$port")
+        || host == "127.0.0.1" || host == "127.0.0.1:$port" || host == "[::1]" || host == "[::1]:$port"
+}
+
+priv fn page(target: str) -> (u64, u64) {
+    let offset: u64 = 0
+    let limit: u64 = 100
+    if target.starts_with("/?") {
+        for pair in target[2..target.len()].clone().split("&") {
+            if pair.starts_with("offset=") {
+                offset = try { std.num.parse_u64(pair[7..pair.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            } else if pair.starts_with("limit=") {
+                limit = try { std.num.parse_u64(pair[6..pair.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => 100u64 }
+            }
+        }
+    }
+    (offset, std.num.min(limit, 10_000))
+}
+
+priv fn valid_action(action: str) -> bool {
+    match action {
+        "accept" | "accept-non-empty" | "abort" | "cancel" | "up" | "down" |
+        "previous" | "next" | "page-up" | "page-down" | "previous-page" | "next-page" |
+        "first" | "top" | "last" | "toggle" | "select" | "deselect" | "deselect-all" |
+        "clear-selection" | "select-all" | "toggle-all" | "clear-query" | "toggle-sort" |
+        "toggle-raw" | "toggle-preview" | "preview-up" | "preview-down" | "preview-top" |
+        "clear-screen" | "ignore" => { return true },
+        _ => (),
+    }
+    let bracket = action.find("(") ?? action.len()
+    if bracket == action.len() || !action.ends_with(")") { return false }
+    let name = action[0..bracket]
+    if !(name == "change-query" || name == "append-query" || name == "change-prompt" || name == "pos") { return false }
+    let depth: u64 = 0
+    let escaped = false
+    for at in bracket..action.len() {
+        let c = action.byte(at)
+        if escaped { escaped = false; continue }
+        if c == 92 { escaped = true; continue }
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 && at != action.len() - 1 { return false }
+        }
+    }
+    depth == 0 && !escaped
+}
+
+priv fn parse_actions(body: str) -> Option<Vec<str>> {
+    let text = body.trim()
+    if text.is_empty() { return .None }
+    let result: Vec<str> = []
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    let depth: u64 = 0
+    let escaped = false
+    for at in start..text.len() {
+        let c = text.byte(at)
+        if c < 32 || c == 127 { return .None }
+        if escaped { escaped = false; continue }
+        if c == 92 { escaped = true; continue }
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        if c == 43 && depth == 0 {
+            let action = text[start..at].trim()
+            if !valid_action(action) || result.len() >= 63 { return .None }
+            result.push(action.clone())
+            start = at + 1
+        }
+    }
+    if depth != 0 || escaped { return .None }
+    let last = text[start..text.len()].trim()
+    if !valid_action(last) { return .None }
+    result.push(last.clone())
+    .Some(result)
+}
+
+priv fn response(code: str, kind: str, body: str) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(body.len() + 128)
+    buf.push_str("HTTP/1.1 $code\r\nConnection: close\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n")
+    buf.push_str(body)
+    buf
+}
+
+priv fn problem(code: str, body: str) -> std.bytes.Bytes {
+    response(code, "text/plain; charset=utf-8", body)
+}
+
+priv fn decode_response(server: Listener, bytes: [u8], status: (u64, u64) -> str from { status },
+                        mut commands: Vec<str>) -> Option<std.bytes.Bytes> {
+    let separator: Option<u64> = .None
+    let room = std.num.min(bytes.len, HEADER_LIMIT + 4)
+    if room >= 4 {
+        for i in 0..room - 3 {
+            if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                separator = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(head_end) = separator else {
+        if bytes.len > HEADER_LIMIT { return .Some(problem("431 Request Header Fields Too Large", "Request header too large\n")) }
+        return .None
+    }
+    let head = try { std.text.from_utf8_slice(bytes[0..head_end])? } catch {
+        std.Malformed { .. } => { return .Some(problem("400 Bad Request", "Invalid request header\n")) }
+    }
+    let .Some(request) = parse_request(head) else {
+        return .Some(problem("400 Bad Request", "Invalid HTTP request\n"))
+    }
+    if !key_matches(server.key, request.api_key) {
+        return .Some(problem("401 Unauthorized", "Invalid API key\n"))
+    }
+    if !request.origin.is_empty() || (server.path.is_empty() && !local_host(request.host, server.port)) {
+        return .Some(problem("403 Forbidden", "Invalid request origin\n"))
+    }
+    if request.target != "/" && !request.target.starts_with("/?") {
+        return .Some(problem("404 Not Found", "Unknown request path\n"))
+    }
+
+    if request.method == "GET" {
+        let (offset, limit) = page(request.target)
+        let body = status(offset, limit)
+        if body.len() > RESPONSE_LIMIT {
+            return .Some(problem("413 Content Too Large", "Reduce the requested limit\n"))
+        }
+        return .Some(response("200 OK", "application/json", body))
+    }
+    if request.method != "POST" {
+        return .Some(problem("405 Method Not Allowed", "Use GET or POST\n"))
+    }
+    if request.content_length > BODY_LIMIT {
+        return .Some(problem("413 Content Too Large", "Action body too large\n"))
+    }
+    let body_start = head_end + 4
+    let body_end = body_start + request.content_length
+    if bytes.len < body_end { return .None }
+    let body = try { std.text.from_utf8_slice(bytes[body_start..body_end])? } catch {
+        std.Malformed { .. } => { return .Some(problem("400 Bad Request", "Action body must be UTF-8\n")) }
+    }
+    let .Some(actions) = parse_actions(body) else {
+        return .Some(problem("400 Bad Request", "Invalid or unsupported remote action\n"))
+    }
+    for action in move actions { commands.push(move action) }
+    .Some(response("200 OK", "text/plain; charset=utf-8", ""))
+}
+
+priv fn accept_client(raw: i32) -> Option<i32> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let got = try { Option<i32>.Some(std.os.into_raw(move std.os.accept_nonblocking(fd)?)) }
+        catch { std.os.Errno { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn failed_io(code: i32) -> bool {
+    code != std.os.EAGAIN && (std.os.target() != .Windows || code != 10_035)
+}
+
+priv fn read_client(raw: i32, mut input: std.bytes.Bytes) -> (bool, bool) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let buf: [u8; 4096] = [0; 4096]
+    let result = try {
+        let count = std.os.recv(fd, mut buf)?
+        if count > 0 { input.push_bytes(buf[0..count]) }
+        (count > 0, count == 0)
+    } catch {
+        std.os.Errno { code } => (false, failed_io(code)),
+    }
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+priv fn write_client(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let got = try { Option<u64>.Some(std.os.send(fd, bytes)?) } catch {
+        std.os.Errno { code } => { if failed_io(code) { .None } else { .Some(0) } },
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+pub fn poll(mut server: Listener, status: (u64, u64) -> str from { status }) -> Vec<str> needs { std.os.Libc } {
+    let commands: Vec<str> = []
+    if server.raw < 0 { return commands }
+    let now = std.perf.now_ns()
+    let old = move server.clients
+    server.clients = []
+    for client in move old {
+        if now - client.touched > CLIENT_TIMEOUT_NS {
+            std.os.close_quiet(move std.os.from_raw(client.raw))
+            continue
+        }
+        if client.output.is_empty() {
+            let (progress, gone) = read_client(client.raw, mut client.input)
+            if gone {
+                std.os.close_quiet(move std.os.from_raw(client.raw))
+                continue
+            }
+            if progress {
+                client.touched = now
+                if decode_response(server, client.input.view_of(), status, mut commands) is .Some(output) {
+                    client.output = move output
+                }
+            }
+        }
+        if !client.output.is_empty() {
+            let .Some(sent) = write_client(client.raw, client.output.view_of()[client.written..client.output.len()]) else {
+                std.os.close_quiet(move std.os.from_raw(client.raw))
+                continue
+            }
+            if sent > 0 {
+                client.written += sent
+                client.touched = now
+            }
+            if client.written == client.output.len() {
+                std.os.close_quiet(move std.os.from_raw(client.raw))
+                continue
+            }
+        }
+        server.clients.push(move client)
+    }
+    for _ in 0..4 {
+        if server.clients.len() >= CLIENT_LIMIT { break }
+        let .Some(raw) = accept_client(server.raw) else { break }
+        server.clients.push(Client { raw, touched: now, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), written: 0 })
+    }
+    commands
+}
+
+test "listener recognizes HTTP headers, authentication, and GET pagination" {
+    let .Some(request) = parse_request("GET /?offset=7&limit=2 HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: test-key") else {
+        assert false
+        return
+    }
+    assert request.method == "GET"
+    assert request.host == "localhost"
+    assert key_matches("test-key", request.api_key)
+    assert !key_matches("test-kex", request.api_key)
+    assert page(request.target) == (7u64, 2u64)
+    assert parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 8").is_none()
+    assert parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked").is_none()
+}
+
+test "listener admits only complete command-free action chains" {
+    let .Some(actions) = parse_actions("+change-query(a+b,(c))+pos(-1)+select") else {
+        assert false
+        return
+    }
+    assert actions.len() == 3
+    assert actions[0] == "change-query(a+b,(c))"
+    assert actions[1] == "pos(-1)"
+    assert actions[2] == "select"
+    assert parse_actions("first+execute(example)").is_none()
+    assert parse_actions("change-query(text),reload(example)").is_none()
+    assert parse_actions("change-query(text))+become(example)").is_none()
+    assert parse_actions("change-prompt(\x1b[2J)").is_none()
+}
+
+test "listener waits for the complete POST body before queueing an action" {
+    let server = Listener.inactive()
+    let actions: Vec<str> = []
+    let partial = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nsel")
+    let full = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nselect")
+    assert decode_response(server, partial, { _offset, _limit => "{}" }, mut actions).is_none()
+    assert actions.is_empty()
+    assert decode_response(server, full, { _offset, _limit => "{}" }, mut actions).is_some()
+    assert actions.len() == 1
+    assert actions[0] == "select"
+}

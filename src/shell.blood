@@ -1,0 +1,144 @@
+namespace b4b.shell
+
+pub fn command(script: str, override: str) -> std.sys.Command needs { std.sys.Env } {
+    let fallback = std.sys.Env.var("SHELL") ?? "sh"
+    let shell = if fallback.is_empty() { "sh" } else { fallback.clone() }
+    let words: Vec<str> = if override.is_empty() {
+        [shell.clone(), "-c"]
+    } else {
+        match b4b.options.split_options(override) {
+            .Ok(args) => args,
+            .Err(_) => [shell.clone(), "-c"],
+        }
+    }
+    if words.is_empty() { return std.sys.argv_command([shell, "-c", script.clone()]) }
+    let child = std.sys.command(words[0])
+    if words.len() == 1 { child.args.push("-c") }
+    for i in 1..words.len() { child.args.push(words[i].clone()) }
+    child.args.push(script.clone())
+    child
+}
+
+pub fn script(name: str) -> str {
+    match name {
+        "bash" => bash(),
+        "zsh" => zsh(),
+        "fish" => fish(),
+        "nushell" => nushell(),
+        _ => "",
+    }
+}
+
+priv fn bash() -> str {
+    r#"# Source with: source <(b4b --bash)
+_b4b_file_widget() {
+    local file quoted
+    while IFS= read -r -d '' file; do
+        printf -v quoted '%q ' "$file"
+        READLINE_LINE=${READLINE_LINE:0:READLINE_POINT}$quoted${READLINE_LINE:READLINE_POINT}
+        READLINE_POINT=$((READLINE_POINT + ${#quoted}))
+    done < <(command b4b --multi --print0)
+}
+_b4b_history_widget() {
+    local picked
+    picked=$(HISTTIMEFORMAT= history | sed -E 's/^[[:blank:]]*[0-9]+[[:blank:]]+//' |
+        command b4b --tac --scheme=history --query="$READLINE_LINE") || return
+    READLINE_LINE=$picked
+    READLINE_POINT=${#READLINE_LINE}
+}
+_b4b_directory_widget() {
+    local dir
+    IFS= read -r -d '' dir < <(command b4b --walker=dir,follow,hidden --print0) || return
+    builtin cd -- "$dir"
+}
+if [[ $- == *i* ]]; then
+    bind -x '"\C-t":_b4b_file_widget'
+    bind -x '"\C-r":_b4b_history_widget'
+    bind -x '"\ec":_b4b_directory_widget'
+fi
+"#
+}
+
+priv fn zsh() -> str {
+    r#"# Source with: source <(b4b --zsh)
+_b4b_file_widget() {
+    local file
+    while IFS= read -r -d '' file; do
+        LBUFFER+="${(q)file} "
+    done < <(command b4b --multi --print0)
+    zle reset-prompt
+}
+_b4b_history_widget() {
+    local picked
+    picked=$(fc -l -n 1 | command b4b --tac --scheme=history --query="$LBUFFER") || return
+    BUFFER=$picked
+    CURSOR=${#BUFFER}
+    zle reset-prompt
+}
+_b4b_directory_widget() {
+    local dir
+    IFS= read -r -d '' dir < <(command b4b --walker=dir,follow,hidden --print0) || return
+    builtin cd -- "$dir"
+    zle reset-prompt
+}
+if [[ -o interactive ]]; then
+    zle -N _b4b_file_widget
+    zle -N _b4b_history_widget
+    zle -N _b4b_directory_widget
+    bindkey '^T' _b4b_file_widget
+    bindkey '^R' _b4b_history_widget
+    bindkey '^[c' _b4b_directory_widget
+fi
+"#
+}
+
+priv fn fish() -> str {
+    r#"# Source with: b4b --fish | source
+function _b4b_file_widget
+    command b4b --multi --print0 | string split0 | while read -l file
+        commandline -i (string escape -- "$file")' '
+    end
+    commandline -f repaint
+end
+function _b4b_history_widget
+    set -l picked (history --null | command b4b --read0 --print0 --scheme=history | string split0)
+    if test (count $picked) -eq 1
+        commandline -r -- "$picked"
+    end
+    commandline -f repaint
+end
+function _b4b_directory_widget
+    set -l picked (command b4b --walker=dir,follow,hidden --print0 | string split0)
+    if test (count $picked) -eq 1
+        builtin cd -- "$picked"
+    end
+    commandline -f repaint
+end
+if status is-interactive
+    bind \ct _b4b_file_widget
+    bind \cr _b4b_history_widget
+    bind \ec _b4b_directory_widget
+end
+"#
+}
+
+priv fn nushell() -> str {
+    r#"# Save with: b4b --nushell | save b4b.nu
+# Load with: use b4b.nu *
+export def b4b-pick [] {
+    let input = $in
+    $input | each { into string } | str join (char newline) | ^b4b
+}
+
+export def b4b-history [] {
+    history | get command | reverse | b4b-pick
+}
+
+export def --env b4b-cd [] {
+    let dir = (^b4b --walker=dir,follow,hidden | str trim)
+    if ($dir | is-not-empty) {
+        cd $dir
+    }
+}
+"#
+}

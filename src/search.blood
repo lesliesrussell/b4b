@@ -1,0 +1,326 @@
+namespace b4b.search
+
+@derive(Copy)
+priv struct Ranked {
+    index: u64,
+    score: i64,
+    start: u64,
+    end_ratio: f64,
+    length: u64,
+    pathname: u64,
+    chunk: u64,
+}
+
+pub extern service DelimiterRegex {
+    fn compile(@ptr mut storage: [u64], @ptr pattern: [u8], flags: i32) -> i32 = "regcomp"
+    fn find(@ptr storage: [u64], @ptr text: [u8], count: u64, @ptr mut offsets: [u64], flags: i32) -> i32 = "regexec"
+    fn release(@ptr mut storage: [u64]) = "regfree"
+}
+
+@derive(Copy)
+priv struct Field {
+    start: u64,
+    content_end: u64,
+    end: u64,
+}
+
+priv fn whitespace_fields(s: str) -> Vec<Field> {
+    let pieces = Vec.new<Field>()
+    let at = 0u64
+    while at < s.len() && (s.byte(at) == 32 || s.byte(at) == 9) { at += 1 }
+    while at < s.len() {
+        let start = at
+        while at < s.len() && s.byte(at) != 32 && s.byte(at) != 9 { at += 1 }
+        let content_end = at
+        while at < s.len() && (s.byte(at) == 32 || s.byte(at) == 9) { at += 1 }
+        pieces.push(Field { start, content_end, end: at })
+    }
+    pieces
+}
+
+priv fn literal_fields(s: str, delimiter: str) -> Vec<Field> {
+    let pieces = Vec.new<Field>()
+    let start = 0u64
+    while start <= s.len() {
+        let found = try { Option<u64>.Some(s.find_from(delimiter, start)?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let .Some(content_end) = found else {
+            pieces.push(Field { start, content_end: s.len(), end: s.len() })
+            break
+        }
+        let end = content_end + delimiter.len()
+        pieces.push(Field { start, content_end, end })
+        start = end
+    }
+    pieces
+}
+
+priv fn regexp_fields(s: str, delimiter: str) -> Vec<Field> needs { DelimiterRegex } {
+    // Aligned opaque storage for regex_t on the supported POSIX runtimes.
+    let storage = Vec.filled<u64>(32, 0)
+    let pattern = std.bytes.Bytes.new()
+    let translated = delimiter.replace(r#"\s"#, "[[:space:]]").replace(r#"\d"#, "[[:digit:]]").replace(r#"\w"#, "[[:alnum:]_]")
+    pattern.push_str(translated)
+    pattern.push_byte(0)
+    if DelimiterRegex.compile(mut storage.items.slice_mut(0, storage.len()), pattern, 1) != 0 {
+        return literal_fields(s, delimiter)
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str(s)
+    text.push_byte(0)
+    let pieces = Vec.new<Field>()
+    let offsets = Vec.filled<u64>(2, 0)
+    let start = 0u64
+    let scan = 0u64
+    while scan <= s.len() {
+        let flag = if scan == 0 { 0 } else { 1 }
+        if DelimiterRegex.find(storage, text.view_of()[scan..text.len()], 1, mut offsets.items.slice_mut(0, 2), flag) != 0 { break }
+        // Darwin uses a 64-bit regoff_t. Linux uses two packed 32-bit offsets.
+        let darwin = std.os.target() == .MacOs
+        let from = if darwin { offsets[0] } else { offsets[0] & 0xffffffff }
+        let to = if darwin { offsets[1] } else { offsets[0] >> 32 }
+        if from > to || to > s.len() - scan { break }
+        let content_end = scan + from
+        let end = scan + to
+        if from != to && s.is_char_boundary(content_end) && s.is_char_boundary(end) {
+            pieces.push(Field { start, content_end, end })
+            start = end
+            scan = end
+        } else {
+            scan = end + 1
+            while scan < s.len() && !s.is_char_boundary(scan) { scan += 1 }
+        }
+    }
+    DelimiterRegex.release(mut storage.items.slice_mut(0, storage.len()))
+    pieces.push(Field { start, content_end: s.len(), end: s.len() })
+    pieces
+}
+
+priv fn fields(s: str, delimiter: str) -> Vec<Field> needs { DelimiterRegex } {
+    if delimiter.is_empty() { return whitespace_fields(s) }
+    if delimiter.next_grapheme(0) == delimiter.len() { return literal_fields(s, delimiter) }
+    for byte in std.bytes.of_str(delimiter) {
+        if byte == 46 || byte == 92 || byte == 91 || byte == 40 || byte == 124 ||
+            byte == 43 || byte == 42 || byte == 63 || byte == 123 || byte == 94 || byte == 36 {
+            return regexp_fields(s, delimiter)
+        }
+    }
+    literal_fields(s, delimiter)
+}
+
+priv fn position(s: str, count: i64, fallback: i64) -> i64 {
+    if s.is_empty() { return fallback }
+    let value = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+    if value < 0 { return count + value + 1 }
+    value
+}
+
+priv fn assemble(s: str, pieces: Vec<Field>, expression: str) -> str {
+    let count = pieces.len().to_i64()
+    let out = ""
+    let stop = 0u64
+    for term in expression.split(",") {
+        let limits = term.split("..")
+        let first = position(limits[0], count, 1)
+        let last = if limits.len() == 1 { first } else { position(limits[1], count, count) }
+        let at = std.num.max(first, 1)
+        while at <= std.num.min(last, count) {
+            let piece = pieces[(at - 1).to_u64()]
+            stop = out.len() + piece.content_end - piece.start
+            out.push(s[piece.start..piece.end])
+            at += 1
+        }
+    }
+    out[0..stop].clone()
+}
+
+pub fn project(s: str, expression: str, delimiter: str) -> str needs { DelimiterRegex } {
+    if expression.is_empty() { return s.clone() }
+    assemble(s, fields(s, delimiter), expression)
+}
+
+priv fn transform(s: str, expression: str, delimiter: str, index: u64) -> str needs { DelimiterRegex } {
+    if expression.is_empty() { return s.clone() }
+    if b4b.template.range_syntax(expression) { return project(s, expression, delimiter) }
+    let pieces = fields(s, delimiter)
+    let out = ""
+    for part in b4b.template.parse(expression) {
+        if !part.field {
+            out.push(part.text)
+        } else if part.text == "n" {
+            std.text.push_u64(mut out, index)
+        } else if b4b.template.valid_range(part.text) {
+            out.push(assemble(s, pieces, part.text))
+        }
+    }
+    out
+}
+
+priv fn source_index(index: u64, config: b4b.options.Config) -> u64 {
+    if index < config.header_lines { index } else { index + config.source_offset }
+}
+
+pub fn display(s: str, index: u64, config: b4b.options.Config) -> str needs { DelimiterRegex } {
+    transform(s, config.with_nth, config.delimiter, source_index(index, config))
+}
+
+pub fn accepted(s: str, index: u64, config: b4b.options.Config) -> str needs { DelimiterRegex } {
+    transform(s, config.accept_nth, config.delimiter, source_index(index, config))
+}
+
+pub fn pattern(query: str, config: b4b.options.Config, backward: bool) -> b4b.matcher.Query {
+    b4b.matcher.parse(query, b4b.matcher.MatchOptions {
+        exact: config.exact,
+        extended: config.extended,
+        literal: config.literal,
+        case_mode: config.case_mode,
+        scheme: config.scheme,
+        algorithm: config.algorithm,
+        backward,
+    })
+}
+
+pub fn matches(s: str, index: u64, config: b4b.options.Config, query: b4b.matcher.Query) -> bool needs { DelimiterRegex } {
+    if b4b.matcher.is_empty(query) { return true }
+    if config.with_nth.is_empty() && config.nth.is_empty() { return b4b.matcher.evaluate(query, s).is_some() }
+    let shown = display(s, index, config)
+    if config.nth.is_empty() { return b4b.matcher.evaluate(query, shown).is_some() }
+    b4b.matcher.evaluate(query, project(shown, config.nth, config.delimiter)).is_some()
+}
+
+pub fn strip_ansi(s: str) -> str {
+    let pos = 0u64
+    let start = 0u64
+    let out = ""
+    while pos < s.len() {
+        if s.byte(pos) != 27 {
+            pos += 1
+            continue
+        }
+        out.push(s[start..pos])
+        pos += 1
+        if pos < s.len() && s.byte(pos) == 91 {
+            pos += 1
+            while pos < s.len() {
+                let byte = s.byte(pos)
+                if byte < 32 || byte > 126 { break }
+                pos += 1
+                if byte >= 64 { break }
+            }
+        } else if pos < s.len() && (s.byte(pos) == 93 || s.byte(pos) == 80 || s.byte(pos) == 95 || s.byte(pos) == 94) {
+            pos += 1
+            while pos < s.len() {
+                let byte = s.byte(pos)
+                pos += 1
+                if byte == 7 { break }
+                if byte == 27 && pos < s.len() && s.byte(pos) == 92 {
+                    pos += 1
+                    break
+                }
+            }
+        } else if pos < s.len() && s.byte(pos) >= 32 && s.byte(pos) < 127 {
+            pos += 1
+        }
+        start = pos
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+priv fn path_start(s: str) -> u64 {
+    let start = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 47 { start = i + 1 }
+    }
+    start
+}
+
+priv fn rune_count(s: str) -> u64 {
+    let count = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) & 192 != 128 { count += 1 }
+    }
+    count
+}
+
+priv fn chunk_length(s: str, start: u64, end: u64) -> u64 {
+    let left = start
+    let right = end
+    while left > 0 && s.byte(left - 1) != 32 && s.byte(left - 1) != 9 { left -= 1 }
+    while right < s.len() && s.byte(right) != 32 && s.byte(right) != 9 { right += 1 }
+    rune_count(s[left..right])
+}
+
+priv fn criterion(item: Ranked, name: str) -> u64 {
+    match name {
+        "begin" => item.start,
+        "pathname" => item.pathname,
+        "chunk" => item.chunk,
+        _ => item.length,
+    }
+}
+
+pub fn rank(items: Vec<str>, query: str, config: b4b.options.Config) -> Vec<u64> needs { DelimiterRegex } {
+    let matches = Vec.new<Ranked>()
+    let indices = Vec.new<u64>()
+    let criteria = if !config.tiebreak.is_empty() {
+        config.tiebreak.split(",")
+    } else if config.scheme == 1 {
+        "pathname,length".split(",")
+    } else if config.scheme == 2 {
+        "index".split(",")
+    } else {
+        "length".split(",")
+    }
+    let pattern = pattern(query, config, criteria.contains("end") || criteria.contains("pathname"))
+    let header = std.num.min(config.header_lines, items.len())
+    let count = items.len() - header
+    for offset in 0..count {
+        let index = if config.tac { items.len() - 1 - offset } else { header + offset }
+        if b4b.matcher.is_empty(pattern) || (config.disabled && config.filter.is_none()) {
+            indices.push(index)
+            continue
+        }
+        let shown = display(items[index], index, config)
+        let text = if config.nth.is_empty() { shown.clone() } else { project(shown, config.nth, config.delimiter) }
+        if b4b.matcher.evaluate(pattern, text) is .Some(found) {
+            if config.sort && pattern.has_positive {
+                let start = std.num.min(found.start, text.len())
+                let end = std.num.min(found.end, text.len())
+                let path = path_start(text)
+                matches.push(Ranked {
+                    index,
+                    score: found.score,
+                    start: rune_count(std.text.trim_start(text[0..start])),
+                    end_ratio: {
+                        let position = rune_count(std.text.trim_start(text[0..end]))
+                        position.to_f64() / (rune_count(text.trim()) + 1).to_f64()
+                    },
+                    length: rune_count(shown.trim()),
+                    pathname: if start >= path { rune_count(text[path..start]) } else { std.u64.MAX },
+                    chunk: chunk_length(text, start, end),
+                })
+            } else {
+                indices.push(index)
+            }
+        }
+    }
+    if matches.is_empty() { return indices }
+    matches.sort_by { a, b =>
+        let by_score = b.score.cmp(a.score)
+        if by_score != .Equal { return by_score }
+        for name in criteria {
+            if name == "index" { break }
+            let by_field = if name == "end" {
+                if b.end_ratio > a.end_ratio { Ordering.Greater }
+                else if b.end_ratio < a.end_ratio { Ordering.Less }
+                else { Ordering.Equal }
+            } else {
+                criterion(a, name).cmp(criterion(b, name))
+            }
+            if by_field != .Equal { return by_field }
+        }
+        if config.tac { b.index.cmp(a.index) } else { a.index.cmp(b.index) }
+    }
+    for item in matches { indices.push(item.index) }
+    indices
+}

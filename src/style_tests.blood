@@ -1,0 +1,59 @@
+namespace b4b.style
+
+test "palette aliases color depths and scoped inheritance" {
+    let p = Palette.new()
+    assert p.apply("dark,prompt:BRIGHT-RED:bold, bg+:#0F2D4F list-border:108,query:underline-curly").is_none()
+    assert p.base == "dark"
+    assert p.sequence("prompt") == "1;91"
+    assert p.sequence("current-bg") == "48;2;15;45;79"
+    assert p.sequence("list-border") == "38;5;108"
+    assert p.sequence("disabled") == "4:3"
+    assert p.sequence("header") != ""
+}
+
+test "repeated overrides preserve attributes until regular" {
+    let p = Palette.new()
+    assert p.apply("pointer:red:bold").is_none()
+    assert p.apply("pointer:underline").is_none()
+    assert p.sequence("pointer") == "1;4;31"
+    assert p.apply("pointer:regular:green").is_none()
+    assert p.sequence("pointer") == "0;32"
+    assert p.apply("bw").is_none()
+    assert p.monochrome()
+    assert p.sequence("pointer") == ""
+}
+
+test "palette rejects unknown elements and malformed values" {
+    let p = Palette.new()
+    assert p.apply("invalid:15").is_some()
+    assert p.apply("fg:256").is_some()
+    assert p.apply("fg:#123").is_some()
+    assert p.apply("fg:default").is_some()
+    assert p.apply("nth:32").is_some()
+    assert p.apply("nth:underline").is_none()
+}
+
+test "style and listener option operands" {
+    let result = b4b.options.parse_args([
+        "--style=full:sharp", "--color=base16,marker:green:bold",
+        "--border-label", "Notes", "--border-label-pos=-2:bottom",
+        "--ellipsis=…", "--gap", "2", "--gap-line", "--scrollbar=│:", "--listen",
+    ])
+    assert result.is_ok()
+    if result is .Ok(c) {
+        assert c.style == "full"
+        assert c.style_border == "sharp"
+        assert c.color.sequence("marker") == "1;32"
+        assert c.border_label == "Notes"
+        assert c.border_label_column == -2
+        assert c.border_label_bottom
+        assert c.ellipsis == "…"
+        assert c.gap == 2
+        assert c.gap_line == "┈"
+        assert c.scrollbar == "│:"
+        assert c.listen == "0"
+    }
+    assert b4b.options.parse_args(["--style=full:invalid"]).is_err()
+    assert b4b.options.parse_args(["--border-label-pos=x"]).is_err()
+    assert b4b.options.parse_args(["--scrollbar=界"]).is_err()
+}

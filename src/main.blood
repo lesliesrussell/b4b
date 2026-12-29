@@ -1,0 +1,162 @@
+namespace b4b
+
+extern service ExitProcess {
+    fn terminate(status: i32) = "exit"
+}
+
+priv fn append_record(mut out: std.bytes.Bytes, record: [u8], zero: bool) {
+    out.push_bytes(record)
+    out.push_byte(if zero { 0u8 } else { 10u8 })
+}
+
+priv fn output(input: source.Input, indices: Vec<u64>, query: str, key: str, config: options.Config, interactive: bool) -> i32 needs { std.sys.Stdio, search.DelimiterRegex } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(32768)
+    if config.print_query { append_record(mut buffer, query, config.print0) }
+    if interactive && !config.expect.is_empty() { append_record(mut buffer, key, config.print0) }
+    for index in indices {
+        let item = search.accepted(input.items[index], index, config)
+        append_record(mut buffer, item, config.print0)
+        if buffer.len() >= 32768 {
+            std.sys.Stdio.write_out(buffer)?
+            buffer.clear()
+        }
+    }
+    if !buffer.is_empty() { std.sys.Stdio.write_out(buffer)? }
+    if indices.is_empty() { 1 } else { 0 }
+}
+
+priv fn stream_filter(mut live: stream.Stream, query: str, config: options.Config) -> i32
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, search.DelimiterRegex } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(32768)
+    let pattern = search.pattern(query, config, false)
+    let index = 0u64
+    let status = 1
+    if config.print_query {
+        append_record(mut buffer, query, config.print0)
+        std.sys.Stdio.write_out(buffer)?
+        buffer.clear()
+    }
+    while !live.done {
+        let input = source.Input {}
+        if stream.pump(mut live, mut input) {
+            for record in input.items {
+                if index >= config.header_lines && search.matches(record, index, config, pattern) {
+                    append_record(mut buffer, search.accepted(record, index, config), config.print0)
+                    status = 0
+                }
+                index += 1
+            }
+            if !buffer.is_empty() {
+                std.sys.Stdio.write_out(buffer)?
+                buffer.clear()
+            }
+        } else if !live.done {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    if live.failed {
+        std.sys.Stdio.eprintln("b4b: could not read standard input")
+        return 2
+    }
+    status
+}
+
+priv fn run() -> i32 needs { std.os.Libc, search.DelimiterRegex, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let defaults = std.sys.Env.var("FZF_DEFAULT_OPTS") ?? ""
+    let path = std.sys.Env.var("FZF_DEFAULT_OPTS_FILE") ?? ""
+    let from_file = ""
+    if !path.is_empty() {
+        from_file = try { std.sys.Fs.read_text(path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("b4b: cannot read ${path}")
+                return 2
+            }
+        }
+    }
+    let parsed = if from_file.is_empty() && defaults.is_empty() {
+        options.parse_args(args)
+    } else {
+        options.parse_options(from_file, defaults, args)
+    }
+    let config = match parsed {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("b4b: ${message}")
+            return 2
+        },
+    }
+    if config.help {
+        std.sys.Stdio.write_out(options.help_text())?
+        return 0
+    }
+    if config.version {
+        std.sys.Stdio.write_out("0.1.0 (b4b)\n")?
+        return 0
+    }
+    if !config.shell.is_empty() {
+        std.sys.Stdio.write_out(shell.script(config.shell))?
+        return 0
+    }
+    if config.man {
+        std.sys.Stdio.write_out(manual.text())?
+        return 0
+    }
+    if popup.run(args, config)? is .Some(status) { return status }
+    if !config.scheme_explicit && std.sys.Stdio.is_tty(0) && !config.bind.contains("start:reload") && !config.bind.contains("start:transform") {
+        config.scheme = 1
+    }
+    let filters_in_order = config.tail == 0 && !config.tac && (!config.sort || config.filter == .Some(""))
+    let should_stream = if config.filter.is_some() { filters_in_order } else {
+        !config.select1 && !config.exit0 && !config.height.starts_with("~")
+    }
+    let live = stream.Stream.inactive()
+    if should_stream {
+        if stream.open(config) is .Some(reader) { live = move reader }
+    }
+    defer stream.close(move live)
+    if !live.done && config.filter is .Some(query) {
+        return stream_filter(mut live, query, config)?
+    }
+    let input = if live.done { source.load(config)? } else { source.Input {} }
+    config.source_offset = input.source_offset
+    let items = input.items
+    if config.filter is .Some(query) {
+        let indices = search.rank(items, query, config)
+        return output(input, indices, query, "", config, false)?
+    }
+    if config.select1 || config.exit0 {
+        let indices = search.rank(items, config.query, config)
+        if (config.select1 && indices.len() == 1) || (config.exit0 && indices.is_empty()) {
+            return output(input, indices, config.query, "", config, true)?
+        }
+    }
+    let header = items.slice(0, std.num.min(config.header_lines, items.len()))
+    let selected = terminal.interactive(move input, config, header, mut live)
+    if selected.status == 2 {
+        let reason = if selected.error.is_empty() { "cannot use the controlling terminal" } else { selected.error.clone() }
+        std.sys.Stdio.eprintln("b4b: ${reason}")
+        return 2
+    }
+    if selected.status == 130 { return 130 }
+    if selected.emit_query {
+        let record = std.bytes.Bytes.with_capacity(selected.query.len() + 1)
+        append_record(mut record, selected.query, config.print0)
+        std.sys.Stdio.write_out(record)?
+        return 0
+    }
+    config.source_offset = selected.input.source_offset
+    output(selected.input, selected.indices, selected.query, selected.key, config, true)?
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc, ExitProcess, search.DelimiterRegex } {
+        let status = try { run()? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("b4b: input/output error")
+                2
+            }
+        }
+        if status != 0 { ExitProcess.terminate(status) }
+    }
+}

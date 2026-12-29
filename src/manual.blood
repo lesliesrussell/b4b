@@ -1,0 +1,57 @@
+namespace b4b.manual
+
+pub fn text() -> str {
+    let manual = r#"B4B(1)
+
+NAME
+    b4b ‒ find and select records with fuzzy matching
+
+SYNOPSIS
+    b4b [OPTIONS]
+    b4b --filter=QUERY [OPTIONS]
+
+DESCRIPTION
+    b4b reads newline-delimited records from standard input. With input
+    attached to a terminal, it runs FZF_DEFAULT_COMMAND or walks the
+    configured roots. The interactive interface uses the controlling
+    terminal and writes accepted records to standard output.
+
+QUERIES
+    Unquoted text matches a subsequence. Words separated by spaces must
+    all match. A vertical bar between terms means either term may
+    match. Backslash escapes a space. A leading apostrophe requests a
+    contiguous match. A leading caret or a trailing dollar sign anchors
+    a match. A leading exclamation mark negates a term.
+
+    For example, "abc !tests" matches records containing a, b, c in
+    order and excludes records containing "tests". "^src/ | .md$"
+    matches paths below src/ or ending in .md.
+
+FIELDS
+    Field indices start at 1, with negative numbers counting from the
+    end. A comma joins fields. Two dots describe an inclusive range
+    and allow either endpoint to be omitted. For example, "2..-1"
+    includes everything after the first field.
+
+    --nth restricts matching. --with-nth transforms the displayed
+    record. --accept-nth transforms the accepted record. Display and
+    accept expressions also accept templates such as "{2}, {1}".
+    Use "{n}" to include the original zero-based record number.
+
+KEYS
+    Arrow keys move the focus. Enter accepts the current or marked
+    items. Escape and Ctrl-C cancel. With --multi, Tab and Shift-Tab
+    mark or unmark an entry and move the focus.
+
+EXIT STATUS
+    0   Accepted a record or printed a successful result
+    1   No matching record
+    2   Option, terminal, or input/output error
+    130 Search cancelled
+
+OPTIONS
+
+"#
+    manual.push(b4b.options.help_text())
+    manual
+}

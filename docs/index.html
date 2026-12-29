@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="b4b is a terminal fuzzy finder written in Blood. Search files, filter streams, and pick results from the command line.">
+  <meta name="theme-color" content="#100101">
+  <title>b4b — Terminal fuzzy finder</title>
+  <link rel="icon" href="./assets/favicon.png">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script src="./assets/site.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <a class="wordmark" href="#top" aria-label="b4b home"><span aria-hidden="true">b<span>4</span>b</span></a>
+      <nav aria-label="Main navigation">
+        <a href="#features">Features</a><a href="#demo">Demo</a><a href="#build">Get started <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="shell hero" aria-labelledby="hero-heading">
+      <div class="hero-copy">
+        <p class="kicker"><span></span> Terminal fuzzy finder / Written in Blood</p>
+        <h1 id="hero-heading">Find it.<br><em>Pipe it.</em></h1>
+        <p class="intro">Pick files, branches, and anything you can pipe in. b4b brings fzf-style fuzzy search to the command line in a clean-room implementation written in Blood.</p>
+        <div class="actions">
+          <a class="button primary" href="#build">Build b4b <span aria-hidden="true">↗</span></a>
+          <a class="button secondary" href="#demo">Try the demo <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+      <figure class="hero-art">
+        <img src="./assets/search-lens.webp" width="1024" height="1024" alt="A turquoise search lens cuts across stacked lines in a burgundy screenprint." fetchpriority="high">
+      </figure>
+    </section>
+
+    <section class="shell features" id="features" aria-labelledby="features-heading">
+      <div class="section-head">
+        <p class="kicker">Features</p>
+        <h2 id="features-heading">Built for the pipe.</h2>
+      </div>
+      <div class="feature-grid">
+        <article><span class="symbol" aria-hidden="true">⌕</span><h3>Search as you type</h3><p>Find subsequences, match exact text, or combine terms. Results can appear while a producer is still writing to the pipe.</p></article>
+        <article><span class="symbol" aria-hidden="true">▣</span><h3>Pick in the terminal</h3><p>Mark multiple results, preview the focused item, and bind keys to reload candidates or run commands. Open the picker in a tmux popup.</p></article>
+        <article><span class="symbol" aria-hidden="true">⇥</span><h3>Script the results</h3><p>Use <code>--filter</code> for noninteractive searches, select fields on output, or pass NUL-delimited records between commands.</p></article>
+      </div>
+    </section>
+
+    <section class="demo-band" id="demo" aria-labelledby="demo-heading">
+      <div class="shell demo-layout">
+        <div class="demo-copy">
+          <p class="kicker">Interactive demo</p>
+          <h2 id="demo-heading">Leave out the middle.</h2>
+          <p>Type a few characters in order. Try <code>mainb</code> to find <code>src/main.blood</code>, or <code>tst</code> for test files. This browser demo uses a simplified match.</p>
+          <p id="demo-help" class="key-help"><kbd>↑</kbd> <kbd>↓</kbd> move <kbd>Enter</kbd> pick</p>
+        </div>
+        <div class="terminal">
+          <div class="terminal-bar"><span aria-hidden="true">● ● ●</span><span>File picker</span></div>
+          <label for="query">Filter sample files</label>
+          <div class="prompt"><span aria-hidden="true">❯</span><input id="query" autocomplete="off" spellcheck="false" placeholder="mainb" aria-describedby="demo-help"></div>
+          <p id="match-count" class="match-count" aria-live="polite"></p>
+          <ul id="results" class="results" aria-label="Matching files"></ul>
+          <p id="picked" class="picked" role="status">Choose a file to see the selection.</p>
+          <noscript><p class="picked">Enable JavaScript to try the browser demo.</p></noscript>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell build" id="build" aria-labelledby="build-heading">
+      <div>
+        <p class="kicker">Get started</p>
+        <h2 id="build-heading">Build from source.</h2>
+        <p>From the project directory, build with Blood 0.0.23 and run b4b in a POSIX terminal. The native release build has been verified on macOS.</p>
+        <details><summary>How close is it to fzf?</summary><p>b4b covers core matching, the interactive picker, and scripting workflows. Compatibility is partial. Advanced layouts, some binding actions, Zellij popups, and native Windows support remain open.</p></details>
+      </div>
+      <div class="command">
+        <div class="command-bar"><span>Build and run</span><button type="button" id="copy-command" hidden>Copy</button></div>
+        <pre><code id="build-command">blood build --release -o b4b
+./b4b --help</code></pre>
+        <p id="copy-status" role="status"></p>
+      </div>
+    </section>
+  </main>
+  <footer><div class="shell footer-inner"><a class="wordmark" href="#top" aria-label="b4b, back to top">b<span>4</span>b</a><span>A terminal fuzzy finder written in Blood.</span><a href="#top">Back to top ↑</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,761 @@
+namespace b4b.options
+
+pub struct Config {
+    pub query: str = "",
+    pub filter: Option<str> = .None,
+    pub print_query: bool = false,
+    pub read0: bool = false,
+    pub print0: bool = false,
+    pub sort: bool = true,
+    pub tac: bool = false,
+    pub extended: bool = true,
+    pub exact: bool = false,
+    pub case_mode: i32 = 0,
+    pub scheme: i32 = 0,
+    pub scheme_explicit: bool = false,
+    pub multi: bool = false,
+    pub multi_limit: u64 = 0,
+    pub select1: bool = false,
+    pub exit0: bool = false,
+    pub prompt: str = "> ",
+    pub reverse: bool = false,
+    pub help: bool = false,
+    pub version: bool = false,
+    pub man: bool = false,
+    pub shell: str = "",
+    pub expect: str = "",
+    pub bind: str = "",
+    pub bindings: Vec<str> = [],
+    pub nth: str = "",
+    pub with_nth: str = "",
+    pub accept_nth: str = "",
+    pub delimiter: str = "",
+    pub tiebreak: str = "",
+    pub algorithm: i32 = 0,
+    pub tail: u64 = 0,
+    pub source_offset: u64 = 0,
+    pub literal: bool = false,
+    pub disabled: bool = false,
+    pub ansi: bool = false,
+    pub sync: bool = false,
+    pub header: str = "",
+    pub header_lines: u64 = 0,
+    pub header_first: bool = false,
+    pub footer: str = "",
+    pub layout: str = "default",
+    pub cycle: bool = false,
+    pub height: str = "",
+    pub min_height: str = "10+",
+    pub border: str = "none",
+    pub border_explicit: bool = false,
+    pub popup: str = "",
+    pub style: str = "default",
+    pub style_border: str = "rounded",
+    pub color: b4b.style.Palette = b4b.style.Palette.new(),
+    pub border_label: str = "",
+    pub border_label_pos: str = "0",
+    pub border_label_column: i64 = 0,
+    pub border_label_bottom: bool = false,
+    pub ellipsis: str = "··",
+    pub gap: u64 = 0,
+    pub gap_line: str = "",
+    pub scrollbar: str = "│",
+    pub no_scrollbar: bool = false,
+    pub info: str = "default",
+    pub no_input: bool = false,
+    pub pointer: str = ">",
+    pub marker: str = ">",
+    pub preview: str = "",
+    pub preview_window: str = "",
+    pub history: str = "",
+    pub history_size: u64 = 1000,
+    pub with_shell: str = "",
+    pub listen: str = "",
+    pub walker: str = "file,follow,hidden",
+    pub walker_roots: Vec<str> = [],
+    pub walker_skip: str = ".git,node_modules",
+    pub no_clear: bool = false,
+    pub no_mouse: bool = false,
+    pub no_color: bool = false,
+    pub no_bold: bool = false,
+    pub no_unicode: bool = false,
+    pub margin: str = "",
+    pub padding: str = "",
+    pub wrap: str = "",
+    pub separator: str = "",
+    pub ghost: str = "",
+    pub no_separator: bool = false,
+    pub scroll_off: u64 = 0,
+    pub hscroll_off: u64 = 10,
+    pub keep_right: bool = false,
+    pub no_hscroll: bool = false,
+    pub raw: bool = false,
+    pub track: bool = false,
+    pub filepath_word: bool = false,
+    pub highlight_line: bool = false,
+}
+
+pub fn Config.new() -> Config {
+    Config {}
+}
+
+pub fn split_options(source: str) -> Result<Vec<str>, str> {
+    let args: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let active = false
+    let quote: u8 = 0
+    let escaped = false
+    let comment = false
+    for index in 0..source.len() {
+        let byte = source.byte(index)
+        if comment {
+            if byte == 10 { comment = false }
+        } else if escaped {
+            if byte != 10 {
+                if quote == 34 && byte != 34 && byte != 36 && byte != 92 && byte != 96 {
+                    word.push_byte(92)
+                }
+                word.push_byte(byte)
+                active = true
+            }
+            escaped = false
+        } else if quote != 0 {
+            if byte == quote {
+                quote = 0
+            } else if byte == 92 && quote == 34 {
+                escaped = true
+            } else {
+                word.push_byte(byte)
+            }
+        } else if byte == 39 || byte == 34 {
+            active = true
+            quote = byte
+        } else if byte == 92 {
+            escaped = true
+        } else if byte == 35 && !active {
+            comment = true
+        } else if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            if active {
+                let value = try { word.to_str()? } catch { std.Malformed { .. } => return .Err("invalid UTF-8 in options") }
+                args.push(move value)
+                word.clear()
+                active = false
+            }
+        } else {
+            word.push_byte(byte)
+            active = true
+        }
+    }
+    if quote != 0 || escaped {
+        return .Err("unterminated quote or escape in options")
+    }
+    if active {
+        let value = try { word.to_str()? } catch { std.Malformed { .. } => return .Err("invalid UTF-8 in options") }
+        args.push(move value)
+    }
+    .Ok(move args)
+}
+
+pub fn parse_options(default_file: str, defaults: str, args: Vec<str>) -> Result<Config, str> {
+    let config = Config.new()
+    let file_args = match split_options(default_file) {
+        .Ok(items) => items,
+        .Err(_) => return .Err("$$FZF_DEFAULT_OPTS_FILE: invalid command line string"),
+    }
+    if apply_args(mut config, file_args) is .Some(message) {
+        return .Err("$$FZF_DEFAULT_OPTS_FILE: $message")
+    }
+    let env_args = match split_options(defaults) {
+        .Ok(items) => items,
+        .Err(_) => return .Err("$$FZF_DEFAULT_OPTS: invalid command line string"),
+    }
+    if apply_args(mut config, env_args) is .Some(message) {
+        return .Err("$$FZF_DEFAULT_OPTS: $message")
+    }
+    if apply_args(mut config, args) is .Some(message) {
+        return .Err(message.clone())
+    }
+    .Ok(move config)
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Config, str> {
+    parse_options("", "", args)
+}
+
+priv fn canonical_name(name: str) -> str {
+    match name {
+        "-e" => "--exact",
+        "+e" => "--no-exact",
+        "-x" => "--extended",
+        "+x" => "--no-extended",
+        "-i" => "--ignore-case",
+        "+i" => "--no-ignore-case",
+        "-s" => "--sort",
+        "+s" => "--no-sort",
+        "-m" => "--multi",
+        "+m" => "--no-multi",
+        "-n" => "--nth",
+        "-d" => "--delimiter",
+        "-q" => "--query",
+        "-f" => "--filter",
+        "-1" => "--select-1",
+        "+1" => "--no-select-1",
+        "-0" => "--exit-0",
+        "+0" => "--no-exit-0",
+        "-h" => "--help",
+        "--inline-info" => "--info-inline",
+        "--tmux" => "--popup",
+        "--no-tmux" => "--no-popup",
+        "--phony" => "--disabled",
+        "--no-phony" => "--enabled",
+        _ => name.clone(),
+    }
+}
+
+priv fn option_parts(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        let equals = try { arg.find("=")? } catch { std.NotFound { .. } => arg.len() }
+        if equals < arg.len() {
+            let name = arg[0..equals].clone()
+            return (canonical_name(name), .Some(arg[equals + 1..arg.len()].clone()))
+        }
+    } else if arg.len() > 2 && arg.is_char_boundary(2) {
+        let name = arg[0..2].clone()
+        if name == "-n" || name == "-d" || name == "-q" || name == "-f" || name == "-m" || name == "-s" {
+            return (canonical_name(name), .Some(arg[2..arg.len()].clone()))
+        }
+    }
+    (canonical_name(arg), .None)
+}
+
+// Modes distinguish switches, required operands, and options with a default operand.
+priv fn value_mode(name: str) -> u8 {
+    match name {
+        "--query" | "--filter" | "--scheme" | "--nth" | "--with-nth" | "--accept-nth" |
+        "--delimiter" | "--tiebreak" | "--algo" | "--tail" | "--style" | "--color" |
+        "--height" | "--min-height" | "--layout" | "--margin" | "--padding" |
+        "--border-label" | "--border-label-pos" | "--id-nth" | "--wrap-sign" |
+        "--freeze-left" | "--freeze-right" | "--scroll-off" | "--hscroll-off" |
+        "--jump-labels" | "--gutter" | "--gutter-raw" | "--pointer" | "--marker" |
+        "--marker-multi-line" | "--ellipsis" | "--tabstop" |
+        "--list-label" | "--list-label-pos" | "--prompt" | "--info" | "--info-command" |
+        "--separator" | "--ghost" | "--input-label" | "--input-label-pos" |
+        "--preview" | "--preview-window" | "--preview-label" | "--preview-label-pos" |
+        "--preview-wrap-sign" | "--header" | "--header-lines" | "--header-label" |
+        "--header-label-pos" | "--footer" | "--footer-label" | "--footer-label-pos" |
+        "--expect" | "--bind" | "--with-shell" | "--walker-root" | "--walker" |
+        "--walker-skip" | "--history" | "--history-size" => 1,
+        "--sort" | "--multi" | "--gap" => 2,
+        "--border" | "--list-border" | "--input-border" | "--preview-border" |
+        "--header-border" | "--header-lines-border" | "--footer-border" |
+        "--wrap" | "--gap-line" | "--scrollbar" => 3,
+        "--popup" | "--listen" | "--listen-unsafe" => 4,
+        _ => 0,
+    }
+}
+
+priv fn number(value: str) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    let start = if value.byte(0) == 43 { 1u64 } else { 0u64 }
+    if start == value.len() { return .None }
+    for i in start..value.len() {
+        let byte = value.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let n = try { std.num.parse_u64(value[start..value.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn signed_number(value: str) -> Option<i64> {
+    let n = try { std.num.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn validate_tiebreak(value: str) -> Option<str> {
+    let seen = Set.new<str>()
+    let criteria = value.split(",")
+    for index in 0..criteria.len() {
+        let item = criteria[index]
+        if item != "length" && item != "chunk" && item != "pathname" &&
+            item != "begin" && item != "end" && item != "index" {
+            return .Some("invalid sort criterion: $item")
+        }
+        if !seen.insert(item.clone()) {
+            return .Some("duplicate sort criteria: $item")
+        }
+        if item == "index" && index + 1 < criteria.len() {
+            return .Some("index should be the last criterion")
+        }
+    }
+    .None
+}
+
+priv fn validate_height(value: str) -> Option<str> {
+    let start = if value.starts_with("~") { 1u64 } else { 0u64 }
+    let height = value[start..value.len()]
+    if height.ends_with("%") {
+        let percent = height[0..height.len() - 1]
+        let p = try { std.num.parse_f64(percent)? } catch { std.Malformed { .. } => return .Some("not a valid percentage: $percent") }
+        if p > 100.0 || p < -100.0 { return .Some("height too large (max: 100%)") }
+    } else if signed_number(height).is_none() {
+        return .Some("not a valid integer: $height")
+    }
+    .None
+}
+
+priv fn optional_word(name: str, value: str) -> bool {
+    if name == "--wrap" {
+        return value == "char" || value == "word"
+    }
+    if name == "--gap-line" {
+        return !value.starts_with("-") && !value.starts_with("+")
+    }
+    value == "rounded" || value == "sharp" || value == "bold" || value == "block" ||
+        value == "thinblock" || value == "double" || value == "dashed" ||
+        value == "horizontal" || value == "vertical" || value == "top" ||
+        value == "bottom" || value == "left" || value == "right" || value == "line" ||
+        value == "none" || value == "inline"
+}
+
+priv fn missing_value(name: str) -> str {
+    match name {
+        "--query" | "--filter" => "query string required",
+        "--prompt" => "prompt string required",
+        "--expect" => "key names required",
+        "--delimiter" => "delimiter required",
+        _ => "value required for $name",
+    }
+}
+
+priv fn apply_args(mut config: Config, args: Vec<str>) -> Option<str> {
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--" {
+            continue
+        }
+        let (name, attached) = option_parts(arg)
+        let mode = value_mode(name)
+        let operand = ""
+        let explicit = false
+        if attached is .Some(value) {
+            if mode == 0 && is_switch(name) {
+                return .Some("unexpected value for $name: $value")
+            }
+            operand = value.clone()
+            explicit = true
+        } else if mode == 1 {
+            if index == args.len() {
+                return .Some(missing_value(name))
+            }
+            operand = args[index].clone()
+            index += 1
+            explicit = true
+        } else if index < args.len() {
+            let next = args[index]
+            if (mode == 2 && signed_number(next).is_some()) ||
+                (mode >= 3 && !next.starts_with("-") && !next.starts_with("+")) {
+                operand = next.clone()
+                index += 1
+                explicit = true
+            }
+        }
+        let result = apply_option(mut config, name, operand, explicit)
+        if result is .Some(message) {
+            return .Some(message.clone())
+        }
+        if name == "--walker-root" {
+            while index < args.len() && !args[index].starts_with("-") && !args[index].starts_with("+") {
+                config.walker_roots.push(args[index].clone())
+                index += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_switch(name: str) -> bool {
+    match name {
+        "--exact" | "--no-exact" | "--extended" | "--no-extended" |
+        "--ignore-case" | "--no-ignore-case" | "--smart-case" |
+        "--no-sort" | "--tac" | "--no-tac" | "--literal" | "--no-literal" |
+        "--disabled" | "--enabled" | "--read0" | "--no-read0" | "--print0" |
+        "--no-print0" | "--ansi" | "--no-ansi" | "--sync" | "--no-sync" |
+        "--no-multi" | "--select-1" | "--no-select-1" | "--exit-0" | "--no-exit-0" |
+        "--print-query" | "--no-print-query" | "--help" | "--version" | "--man" |
+        "--bash" | "--zsh" | "--fish" | "--nushell" | "--cycle" | "--no-cycle" |
+        "--no-wrap" | "--header-first" | "--no-header-first" | "--no-input" |
+        "--input" | "--reverse" | "--no-reverse" | "--no-border" | "--no-clear" |
+        "--clear" | "--mouse" | "--no-mouse" | "--no-color" | "--no-bold" |
+        "--bold" | "--unicode" | "--no-unicode" | "--no-separator" |
+        "--keep-right" | "--no-keep-right" | "--no-hscroll" | "--hscroll" |
+        "--raw" | "--no-raw" | "--track" | "--no-track" | "--filepath-word" |
+        "--no-filepath-word" | "--highlight-line" | "--no-highlight-line" |
+        "--no-preview" | "--info-inline" | "--no-height" | "--no-history" | "--no-expect" |
+        "--no-border-label" | "--no-gap" | "--no-gap-line" | "--no-scrollbar" | "--no-popup" => true,
+        _ => false,
+    }
+}
+
+priv fn apply_option(mut c: Config, name: str, value: str, explicit: bool) -> Option<str> {
+    match name {
+        "--query" => { c.query = value.clone() },
+        "--filter" => { c.filter = .Some(value.clone()) },
+        "--print-query" | "--no-print-query" => { c.print_query = name == "--print-query" },
+        "--read0" | "--no-read0" => { c.read0 = name == "--read0" },
+        "--print0" | "--no-print0" => { c.print0 = name == "--print0" },
+        "--exact" | "--no-exact" => { c.exact = name == "--exact" },
+        "--extended" | "--no-extended" => { c.extended = name == "--extended" },
+        "--ignore-case" => { c.case_mode = 1 },
+        "--no-ignore-case" => { c.case_mode = 2 },
+        "--smart-case" => { c.case_mode = 0 },
+        "--sort" => {
+            if explicit {
+                let .Some(limit) = signed_number(value) else { return .Some("not a valid integer: $value") }
+                c.sort = limit > 0
+            } else {
+                c.sort = true
+            }
+        },
+        "--no-sort" => { c.sort = false },
+        "--tac" | "--no-tac" => { c.tac = name == "--tac" },
+        "--literal" | "--no-literal" => { c.literal = name == "--literal" },
+        "--disabled" | "--enabled" => { c.disabled = name == "--disabled" },
+        "--ansi" | "--no-ansi" => { c.ansi = name == "--ansi" },
+        "--sync" | "--no-sync" => { c.sync = name == "--sync" },
+        "--multi" => {
+            c.multi = true
+            c.multi_limit = 0
+            if explicit {
+                let .Some(limit) = signed_number(value) else { return .Some("not a valid integer: $value") }
+                c.multi = limit != 0
+                c.multi_limit = if limit > 0 { limit.to_u64() } else { 0 }
+            }
+        },
+        "--no-multi" => {
+            c.multi = false
+            c.multi_limit = 0
+        },
+        "--select-1" | "--no-select-1" => { c.select1 = name == "--select-1" },
+        "--exit-0" | "--no-exit-0" => { c.exit0 = name == "--exit-0" },
+        "--expect" => {
+            if value.is_empty() { return .Some("key names required") }
+            if !c.expect.is_empty() && !value.is_empty() { c.expect.push(",") }
+            c.expect.push(value)
+        },
+        "--no-expect" => { c.expect = "" },
+        "--bind" => {
+            c.bindings.push(value.clone())
+            if !c.bind.is_empty() && !value.is_empty() { c.bind.push(",") }
+            c.bind.push(value)
+        },
+        "--prompt" => { c.prompt = value.clone() },
+        "--scheme" => {
+            c.scheme_explicit = true
+            c.scheme = match value {
+                "default" => 0,
+                "path" => 1,
+                "history" => 2,
+                _ => return .Some("invalid scoring scheme: $value (expected: default|path|history)"),
+            }
+        },
+        "--nth" => {
+            if !b4b.template.valid_range(value) { return .Some("invalid format: $value") }
+            c.nth = value.clone()
+        },
+        "--with-nth" => {
+            if b4b.template.validate(value) is .Some(message) { return .Some(message.clone()) }
+            c.with_nth = value.clone()
+        },
+        "--accept-nth" => {
+            if b4b.template.validate(value) is .Some(message) { return .Some(message.clone()) }
+            c.accept_nth = value.clone()
+        },
+        "--delimiter" => { c.delimiter = value.replace("\\t", "\t") },
+        "--tiebreak" => {
+            if validate_tiebreak(value) is .Some(message) { return .Some(message.clone()) }
+            c.tiebreak = value.clone()
+        },
+        "--algo" => {
+            if value != "v1" && value != "v2" { return .Some("invalid algorithm (expected: v1 or v2)") }
+            c.algorithm = if value == "v1" { 1 } else { 0 }
+        },
+        "--tail" => {
+            let .Some(count) = number(value) else { return .Some("number of items to keep must be a positive integer") }
+            if count == 0 { return .Some("number of items to keep must be a positive integer") }
+            c.tail = count
+        },
+        "--header" => { c.header = value.clone() },
+        "--header-lines" => {
+            let .Some(count) = number(value) else { return .Some("header lines must be a non-negative integer") }
+            c.header_lines = count
+        },
+        "--header-first" | "--no-header-first" => { c.header_first = name == "--header-first" },
+        "--footer" => { c.footer = value.clone() },
+        "--layout" => {
+            if value != "default" && value != "reverse" && value != "reverse-list" {
+                return .Some("invalid layout (expected: default / reverse / reverse-list)")
+            }
+            c.layout = value.clone()
+            c.reverse = value != "default"
+        },
+        "--reverse" | "--no-reverse" => {
+            c.reverse = name == "--reverse"
+            c.layout = if c.reverse { "reverse" } else { "default" }
+        },
+        "--cycle" | "--no-cycle" => { c.cycle = name == "--cycle" },
+        "--height" => {
+            if validate_height(value) is .Some(message) { return .Some(message.clone()) }
+            c.height = value.clone()
+        },
+        "--no-height" => { c.height = "" },
+        "--min-height" => {
+            let end = if value.ends_with("+") { value.len() - 1 } else { value.len() }
+            if number(value[0..end]).is_none() { return .Some("minimum height must be a non-negative integer") }
+            c.min_height = value.clone()
+        },
+        "--border" => {
+            c.border_explicit = true
+            if explicit && !optional_word(name, value) { return .Some("invalid border style (expected: rounded|sharp|bold|block|thinblock|double|dashed|horizontal|vertical|top|bottom|left|right|line|inline|none)") }
+            c.border = if explicit { value.clone() } else { "rounded" }
+        },
+        "--no-border" => {
+            c.border_explicit = true
+            c.border = "none"
+        },
+        "--popup" => {
+            if explicit && b4b.popup.geometry(value).is_none() {
+                return .Some("invalid popup option: $value (expected: [center|top|bottom|left|right][,SIZE[%]][,SIZE[%]][,border-native])")
+            }
+            c.popup = if explicit { value.clone() } else { "center,50%" }
+        },
+        "--no-popup" => { c.popup = "" },
+        "--style" => {
+            if value == "default" || value == "minimal" {
+                c.style = value.clone()
+                c.style_border = "rounded"
+            } else if value == "full" || value.starts_with("full:") {
+                let border = if value.len() > 5 { value[5..value.len()].clone() } else { "rounded" }
+                if !optional_word("--border", border) {
+                    return .Some("invalid border style (expected: rounded|sharp|bold|block|thinblock|double|dashed|horizontal|vertical|top|bottom|left|right|line|inline|none)")
+                }
+                if border == "inline" {
+                    return .Some("inline border is only supported for --header-border, --header-lines-border, and --footer-border")
+                }
+                c.style = "full"
+                c.style_border = border.clone()
+            } else {
+                return .Some("unsupported style preset: $value")
+            }
+        },
+        "--color" => {
+            if c.color.apply(value) is .Some(message) { return .Some(message.clone()) }
+            c.no_color = c.color.monochrome()
+        },
+        "--border-label" => { c.border_label = value.clone() },
+        "--no-border-label" => { c.border_label = "" },
+        "--border-label-pos" => {
+            let column = 0i64
+            let bottom = false
+            for item in value.split(":") {
+                if item == "top" {
+                    bottom = false
+                } else if item == "bottom" {
+                    bottom = true
+                } else {
+                    let .Some(number) = signed_number(item) else { return .Some("not a valid integer: $item") }
+                    column = number
+                }
+            }
+            c.border_label_pos = value.clone()
+            c.border_label_column = column
+            c.border_label_bottom = bottom
+        },
+        "--ellipsis" => { c.ellipsis = value.clone() },
+        "--gap" => {
+            let gap = if explicit {
+                let .Some(number) = signed_number(value) else { return .Some("not a valid integer: $value") }
+                number
+            } else { 1 }
+            c.gap = std.num.max(gap, 0).to_u64()
+        },
+        "--no-gap" => { c.gap = 0 },
+        "--gap-line" => { c.gap_line = if explicit { value.clone() } else { "┈" } },
+        "--no-gap-line" => { c.gap_line = "" },
+        "--scrollbar" => {
+            if explicit {
+                let count = 0u64
+                for ch in value.chars() {
+                    if std.text.char_width(ch) != 1 { return .Some("scrollbar display width should be 1") }
+                    count += 1
+                }
+                if count > 2 { return .Some("--scrollbar should be given one or two characters") }
+            }
+            c.scrollbar = if explicit { value.clone() } else { "│" }
+            c.no_scrollbar = c.scrollbar.is_empty()
+        },
+        "--no-scrollbar" => {
+            c.scrollbar = ""
+            c.no_scrollbar = true
+        },
+        "--info" => { c.info = value.clone() },
+        "--info-inline" => { c.info = "inline" },
+        "--no-input" | "--input" => { c.no_input = name == "--no-input" },
+        "--pointer" => { c.pointer = value.clone() },
+        "--marker" => { c.marker = value.clone() },
+        "--preview" => { c.preview = value.clone() },
+        "--no-preview" => { c.preview = "" },
+        "--preview-window" => { c.preview_window = value.clone() },
+        "--history" => { c.history = value.clone() },
+        "--no-history" => { c.history = "" },
+        "--history-size" => {
+            let .Some(count) = number(value) else { return .Some("history max must be a positive integer") }
+            if count == 0 { return .Some("history max must be a positive integer") }
+            c.history_size = count
+        },
+        "--with-shell" => { c.with_shell = value.clone() },
+        "--listen" => {
+            if explicit && value.is_empty() { return .Some("invalid listen address: $value") }
+            c.listen = if explicit { value.clone() } else { "0" }
+        },
+        "--walker" => {
+            let kind = false
+            for item in value.split(",") {
+                if item == "file" || item == "dir" { kind = true }
+                if !item.is_empty() && item != "file" && item != "dir" && item != "follow" && item != "hidden" {
+                    return .Some("invalid walker option: $item")
+                }
+            }
+            if !kind { return .Some("at least one of 'file' or 'dir' should be specified") }
+            c.walker = value.clone()
+        },
+        "--walker-root" => { c.walker_roots.push(value.clone()) },
+        "--walker-skip" => { c.walker_skip = value.clone() },
+        "--no-clear" | "--clear" => { c.no_clear = name == "--no-clear" },
+        "--no-mouse" | "--mouse" => { c.no_mouse = name == "--no-mouse" },
+        "--no-color" => {
+            c.no_color = true
+            c.color = b4b.style.Palette.new()
+            c.color.base = "bw"
+        },
+        "--no-bold" | "--bold" => { c.no_bold = name == "--no-bold" },
+        "--no-unicode" | "--unicode" => { c.no_unicode = name == "--no-unicode" },
+        "--margin" => { c.margin = value.clone() },
+        "--padding" => { c.padding = value.clone() },
+        "--wrap" => {
+            if explicit && !optional_word(name, value) { return .Some("invalid wrap mode: $value (expected: char or word)") }
+            c.wrap = if explicit { value.clone() } else { "char" }
+        },
+        "--no-wrap" => { c.wrap = "" },
+        "--separator" => {
+            c.separator = value.clone()
+            c.no_separator = false
+        },
+        "--no-separator" => { c.no_separator = true },
+        "--ghost" => { c.ghost = value.clone() },
+        "--scroll-off" => {
+            let .Some(count) = number(value) else { return .Some("invalid scroll offset: $value") }
+            c.scroll_off = count
+        },
+        "--hscroll-off" => {
+            let .Some(count) = number(value) else { return .Some("invalid horizontal scroll offset: $value") }
+            c.hscroll_off = count
+        },
+        "--keep-right" | "--no-keep-right" => { c.keep_right = name == "--keep-right" },
+        "--no-hscroll" | "--hscroll" => { c.no_hscroll = name == "--no-hscroll" },
+        "--raw" | "--no-raw" => { c.raw = name == "--raw" },
+        "--track" | "--no-track" => { c.track = name == "--track" },
+        "--filepath-word" | "--no-filepath-word" => { c.filepath_word = name == "--filepath-word" },
+        "--highlight-line" | "--no-highlight-line" => { c.highlight_line = name == "--highlight-line" },
+        "--help" | "--version" | "--man" | "--bash" | "--zsh" | "--fish" | "--nushell" => {
+            c.help = name == "--help"
+            c.version = name == "--version"
+            c.man = name == "--man"
+            c.shell = if c.help || c.version || c.man { "" } else { name[2..name.len()].clone() }
+        },
+        _ => {
+            if value_mode(name) > 0 {
+                return .Some("unsupported option: $name")
+            }
+            return .Some("unknown option: $name")
+        },
+    }
+    .None
+}
+
+pub fn help_text() -> str {
+    r#"Usage: b4b [options]
+
+Read candidates from standard input or find files from the working directory.
+Select a match interactively, or print matching candidates with --filter.
+
+Search
+  -e, --exact               Match contiguous text by default
+  +x, --no-extended         Treat the entire query as one fuzzy pattern
+  -i, --ignore-case         Ignore case (+i forces case-sensitive matching)
+      --smart-case          Respect case when the query contains uppercase text
+      --scheme=NAME         Choose default, path, or history scoring
+      --literal             Disable character normalization
+  -n, --nth=FIELDS          Search only selected fields
+      --with-nth=FIELDS     Display selected fields
+      --accept-nth=FIELDS   Print selected fields
+  -d, --delimiter=REGEX     Split fields using this delimiter
+  +s, --no-sort             Preserve input order
+      --tac                 Reverse input order
+      --disabled            Do not restrict results by query
+      --tail=N              Keep only the last N records
+
+Input and output
+      --read0               Read NUL-delimited candidates
+      --print0              Print NUL-delimited results
+      --ansi                Interpret ANSI style sequences
+  -q, --query=TEXT          Set the initial search query
+  -f, --filter=TEXT         Print matches without opening a terminal interface
+  -1, --select-1            Accept a single match automatically
+  -0, --exit-0              Close automatically when there are no matches
+      --print-query         Print the final query before results
+      --expect=KEYS         Print the key that accepted the result
+
+Terminal
+  -m, --multi[=MAX]         Enable multi-select
+      --bind=BINDINGS       Configure keys and actions
+      --layout=LAYOUT       Use default, reverse, or reverse-list layout
+      --height=HEIGHT       Set the terminal interface height
+      --popup[=OPTIONS]     Show a floating popup inside tmux
+      --tmux[=OPTIONS]      Alias for --popup
+      --border[=STYLE]      Draw a frame
+      --border-label=TEXT   Label the outer border
+      --border-label-pos=N  Set the label column and optionally append :bottom
+      --style=PRESET        Apply default, minimal, or full styling
+      --color=SPEC          Set a base palette and element colors
+      --ellipsis=TEXT       Mark truncated lines
+      --gap[=N]             Insert N rows between items
+      --gap-line[=TEXT]     Draw a line between items
+      --scrollbar[=CHARS]   Set list and preview scrollbar characters
+      --cycle               Wrap movement at the ends of the list
+      --prompt=TEXT         Set the input prompt
+      --header=TEXT         Set the header
+      --header-lines=N      Reserve the first N input lines for the header
+      --preview=COMMAND     Set the preview command
+      --history=FILE        Read and save search history
+      --listen[=ADDRESS]    Receive actions over a local HTTP listener
+
+File traversal
+      --walker=KINDS        Choose file, dir, follow, and hidden
+      --walker-root=DIR     Set directories to walk
+      --walker-skip=NAMES   Skip directories with these names
+
+Environment
+  FZF_DEFAULT_COMMAND      Command that provides candidates when stdin is a terminal
+  FZF_DEFAULT_OPTS          Default CLI options
+  FZF_DEFAULT_OPTS_FILE     File containing default CLI options
+
+      --help                Show this help
+      --version             Show the program version
+"#
+}

@@ -1,0 +1,169 @@
+namespace b4b.source
+
+pub struct Input {
+    items: Vec<str> = [],
+    source_offset: u64 = 0,
+}
+
+priv fn store_record(mut input: Input, index: u64, bytes: [u8], ansi: bool) {
+    let row = std.text.from_utf8_lossy(bytes)
+    let text = if ansi { b4b.search.strip_ansi(row) } else { row }
+    if index == input.items.len() { input.items.push(text) }
+    else { input.items[index] = text }
+}
+
+pub fn append_record(mut input: Input, bytes: [u8], ansi: bool) {
+    let index = input.items.len()
+    store_record(mut input, index, bytes, ansi)
+}
+
+priv struct Collector {
+    input: Input = Input {},
+    count: u64 = 0,
+    header: u64,
+    tail: u64,
+    ansi: bool,
+}
+
+priv fn append(mut collector: Collector, bytes: [u8]) {
+    let count = collector.count
+    collector.count += 1
+    if collector.tail == 0 || count < collector.header {
+        store_record(mut collector.input, count, bytes, collector.ansi)
+    } else if collector.tail > collector.header {
+        let capacity = collector.tail - collector.header
+        let index = collector.header + (count - collector.header) % capacity
+        store_record(mut collector.input, index, bytes, collector.ansi)
+    }
+}
+
+priv fn finish(move collector: Collector) -> Input {
+    let stored = collector.input.items.len()
+    if collector.count == stored { return collector.input }
+    let headers = std.num.min(collector.header, stored)
+    let result = Input { source_offset: collector.count - stored }
+    for i in 0..headers { result.items.push(collector.input.items[i].clone()) }
+    let capacity = stored - headers
+    if capacity > 0 {
+        let first = (collector.count - headers) % capacity
+        for i in 0..capacity {
+            let index = headers + (first + i) % capacity
+            result.items.push(collector.input.items[index].clone())
+        }
+    }
+    result
+}
+
+priv fn split_chunk(mut collector: Collector, mut pending: std.bytes.Bytes, chunk: [u8], delimiter: u8) {
+    let start = 0u64
+    for pos in 0..chunk.len() {
+        if chunk[pos] != delimiter { continue }
+        let data = chunk[start..pos]
+        if pending.is_empty() {
+            append(mut collector, data)
+        } else {
+            pending.push_bytes(data)
+            append(mut collector, pending)
+            pending.clear()
+        }
+        start = pos + 1
+    }
+    if start < chunk.len() { pending.push_bytes(chunk[start..chunk.len()]) }
+}
+
+pub fn records(bytes: [u8], delimiter: u8, ansi: bool) -> Input {
+    collect_records(bytes, delimiter, ansi, 0, 0)
+}
+
+priv fn collect_records(bytes: [u8], delimiter: u8, ansi: bool, header: u64, tail: u64) -> Input {
+    let collector = Collector { header, tail, ansi }
+    let pending = std.bytes.Bytes.new()
+    split_chunk(mut collector, mut pending, bytes, delimiter)
+    if !pending.is_empty() { append(mut collector, pending) }
+    finish(move collector)
+}
+
+priv fn stdin_records(config: b4b.options.Config, delimiter: u8) -> Input needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let collector = Collector { header: config.header_lines, tail: config.tail, ansi: config.ansi }
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(32768)
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        split_chunk(mut collector, mut pending, chunk, delimiter)
+        chunk.clear()
+    }
+    if !pending.is_empty() { append(mut collector, pending) }
+    finish(move collector)
+}
+
+priv struct Walk {
+    files: bool,
+    dirs: bool,
+    hidden: bool,
+    follow: bool,
+    skip: Vec<str>,
+}
+
+priv fn walk(root: str, label: str, settings: Walk, mut ancestors: Set<str>, mut collector: Collector) needs { std.sys.Fs } {
+    let resolved = try { Option<str>.Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => Option<str>.None }
+    let .Some(path) = resolved else { return }
+    if !ancestors.insert(path.clone()) { return }
+    let listing = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for entry in listing {
+        if !settings.hidden && (entry.hidden || entry.name.starts_with(".")) { continue }
+        let child_path = std.path.join(root, entry.name)
+        let child_label = if label.is_empty() { entry.name.clone() } else { std.path.join(label, entry.name) }
+        let kind = entry.kind
+        if kind == .Symlink && settings.follow {
+            let target = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child_path))?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+            if target is .Some(stat) { kind = stat.kind }
+        }
+        if kind == .Dir {
+            if settings.skip.contains(entry.name) { continue }
+            if settings.dirs { append(mut collector, "${child_label}/") }
+            walk(child_path, child_label, settings, mut ancestors, mut collector)
+        } else if settings.files && (kind == .File || kind == .Symlink) {
+            append(mut collector, child_label)
+        }
+    }
+    let _ = ancestors.remove(path)
+}
+
+pub fn load(config: b4b.options.Config) -> Input needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let separator = if config.read0 { 0u8 } else { 10u8 }
+    if !std.sys.Stdio.is_tty(0) {
+        return stdin_records(config, separator)?
+    }
+    let command = std.sys.Env.var("FZF_DEFAULT_COMMAND") ?? ""
+    if !command.is_empty() {
+        let output = std.sys.run_bytes(b4b.shell.command(command, config.with_shell), std.u64.MAX)?
+        return collect_records(output.stdout, separator, config.ansi, config.header_lines, config.tail)
+    }
+    let flags = if config.walker.is_empty() { "file,follow,hidden" } else { config.walker.clone() }
+    let flags = flags.split(",")
+    let skip = if config.walker_skip.is_empty() { ".git,node_modules" } else { config.walker_skip.clone() }
+    let settings = Walk {
+        files: flags.contains("file"), dirs: flags.contains("dir"),
+        hidden: flags.contains("hidden"), follow: flags.contains("follow"), skip: skip.split(","),
+    }
+    let roots: Vec<str> = if config.walker_roots.is_empty() { ["."] } else { config.walker_roots.clone() }
+    let collector = Collector { header: config.header_lines, tail: config.tail, ansi: config.ansi }
+    let ancestors = Set.new<str>()
+    for root in roots {
+        let label = if root == "." { "" } else { root.clone() }
+        walk(root, label, settings, mut ancestors, mut collector)
+    }
+    finish(move collector)
+}
+
+pub fn cap_input(move input: Input, header: u64, tail: u64) -> Input {
+    if tail == 0 || input.items.len() <= std.num.max(header, tail) { return input }
+    let capacity = tail - std.num.min(tail, header)
+    let start = input.items.len() - capacity
+    let kept = Input { source_offset: input.source_offset + start - header }
+    let index = 0u64
+    for item in move input.items {
+        if index < header || index >= start { kept.items.push(move item) }
+        index += 1
+    }
+    kept
+}

@@ -1,0 +1,1562 @@
+namespace b4b.terminal
+
+pub struct Selection {
+    input: b4b.source.Input,
+    query: str,
+    indices: Vec<u64>,
+    key: str,
+    status: u8,
+    error: str = "",
+    emit_query: bool = false,
+}
+
+priv layer ExitBridge: std.os.TermExitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
+    fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) { std.os.term_exit_write_owned_once(fd, buf) }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) { std.os.term_exit_read_owned_once(fd, mut buf) }
+}
+
+priv layer WaitBridge: std.os.TermWaitBridge needs { std.os.Libc } {
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra_fd) }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 {
+        std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out)
+    }
+}
+
+priv const ESC: str = "\x1b"
+priv const RESET: str = "\x1b[0m"
+priv const CLEAR_LINE: str = "\x1b[2K"
+priv const HIDE_CURSOR: str = "\x1b[?25l"
+priv const SHOW_CURSOR: str = "\x1b[?25h"
+priv const ENTER_ALT: str = "\x1b[?1049h"
+priv const LEAVE_ALT: str = "\x1b[?1049l"
+priv const ENABLE_MOUSE: str = "\x1b[?1000h\x1b[?1006h"
+priv const DISABLE_MOUSE: str = "\x1b[?1006l\x1b[?1000l"
+priv const ENABLE_PASTE: str = "\x1b[?2004h"
+priv const DISABLE_PASTE: str = "\x1b[?2004l"
+
+priv struct Key {
+    name: str,
+    text: str = "",
+    row: u64 = 0,
+}
+
+priv struct State {
+    query: str,
+    cursor: u64,
+    ranked: Vec<u64>,
+    raw_matches: Set<u64> = Set.new(),
+    match_count: u64 = 0,
+    focus: u64 = 0,
+    offset: u64 = 0,
+    selected: Vec<u64>,
+    history: Vec<str>,
+    history_at: u64 = 0,
+    history_draft: str = "",
+    preview_visible: bool,
+    preview_item: Option<u64> = .None,
+    preview_query: str = "",
+    preview_selected: Vec<u64> = [],
+    preview_text: str = "",
+    preview_scroll: u64 = 0,
+    paste: bool = false,
+    input_changed: bool = false,
+    results_changed: bool = false,
+    results_from_remote: bool = false,
+    emit_query: bool = false,
+    listener_port: u64 = 0,
+    listener_path: str = "",
+}
+
+priv struct Terminal {
+    fd: i32,
+    input: i32,
+    setup: str,
+    cleanup: str,
+    inline_clear: str,
+}
+
+priv struct Geometry {
+    rows: u64,
+    cols: u64,
+    content_top: u64,
+    total_content: u64,
+    list_top: u64,
+    list_rows: u64,
+    list_extent: u64,
+    list_step: u64,
+    list_cols: u64,
+    preview_top: u64,
+    preview_rows: u64,
+    preview_left: u64,
+    preview_cols: u64,
+    left: u64,
+    width: u64,
+    header_top: u64,
+    header_rows: u64,
+    footer_top: u64,
+    footer_rows: u64,
+    prompt_row: u64,
+    info_row: u64,
+    has_info: bool,
+    border: bool,
+    reverse: bool,
+}
+
+priv fn close_tty(fd: i32) needs { std.os.Libc } {
+    let _ = std.os.close(move std.os.from_raw(fd)) ?? ()
+}
+
+priv fn restore_tty(fd: i32, input: i32, leave_inline: str) needs { std.os.Libc } {
+    if !leave_inline.is_empty() {
+        let _ = std.os.write_raw_all(fd, leave_inline) ?? ()
+    }
+    let _ = std.os.term_exit_finish_for(fd, 1i32)
+    let _ = std.os.term_leave(input)
+}
+
+priv fn display_size(fd: i32) -> std.sys.Winsize needs { std.os.Libc } {
+    std.os.term_winsize(fd) ?? std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 }
+}
+
+priv fn force_minimum(value: u64, default_value: u64) -> u64 {
+    if value == 0u64 { default_value } else { value }
+}
+
+priv fn portion(size: str, extent: u64) -> u64 {
+    if size.ends_with("%") {
+        let fraction = std.num.parse_u64(size[0u64..size.len() - 1u64]) ?? 0u64
+        return extent * std.num.min(fraction, 100u64) / 100u64
+    }
+    std.num.min(std.num.parse_u64(size) ?? 0u64, extent)
+}
+
+priv fn screen_height(config: b4b.options.Config, rows: u64, count: u64) -> u64 {
+    if config.height.is_empty() { return rows }
+    let adaptive = config.height.starts_with("~")
+    let spec = if adaptive { config.height[1u64..config.height.len()].clone() } else { config.height.clone() }
+    let negative = spec.starts_with("-")
+    let amount = if negative { spec[1u64..spec.len()].clone() } else { spec.clone() }
+    let requested = portion(amount, rows)
+    let height = if negative { rows - requested } else { requested }
+    let min_spec = if config.min_height.ends_with("+") { config.min_height[0u64..config.min_height.len() - 1u64].clone() } else { config.min_height.clone() }
+    let min_height = if amount.ends_with("%") { std.num.parse_u64(min_spec) ?? 10u64 } else { 1u64 }
+    let height = std.num.min(rows, std.num.max(height, min_height))
+    if adaptive { std.num.min(height, count + 6u64) } else { height }
+}
+
+priv fn insets(spec: str, rows: u64, cols: u64) -> (u64, u64, u64, u64) {
+    let parts = spec.split(",")
+    match parts.len() {
+        1u64 => (portion(parts[0], rows), portion(parts[0], cols), portion(parts[0], rows), portion(parts[0], cols)),
+        2u64 => (portion(parts[0], rows), portion(parts[1], cols), portion(parts[0], rows), portion(parts[1], cols)),
+        3u64 => (portion(parts[0], rows), portion(parts[1], cols), portion(parts[2], rows), portion(parts[1], cols)),
+        4u64 => (portion(parts[0], rows), portion(parts[1], cols), portion(parts[2], rows), portion(parts[3], cols)),
+        _ => (0u64, 0u64, 0u64, 0u64),
+    }
+}
+
+priv fn border_kind(config: b4b.options.Config) -> str {
+    if config.border != "none" { return config.border.clone() }
+    if config.style == "full" { return config.style_border.clone() }
+    "none"
+}
+
+priv fn geometry(rows: u64, cols: u64, config: b4b.options.Config, state: State, header: Vec<str>, footer: Vec<str>) -> Geometry {
+    let (top, right, bottom, left) = insets(config.margin, rows, cols)
+    let (pad_top, pad_right, pad_bottom, pad_left) = insets(config.padding, rows, cols)
+    let left = std.num.min(left + pad_left, cols / 4u64)
+    let right = std.num.min(right + pad_right, cols / 4u64)
+    let top = std.num.min(top + pad_top, rows / 4u64)
+    let bottom = std.num.min(bottom + pad_bottom, rows / 4u64)
+    let width = cols - left - right
+    let height = rows - top - bottom
+    let border = border_kind(config) != "none" && width >= 5u64 && height >= 5u64
+    let frame = if border { 1u64 } else { 0u64 }
+    let content_top = top + frame
+    let total_content = height - frame * 2u64
+    let inner_width = width - frame * 2u64
+    let preview_top = content_top
+    let preview_left = left + frame
+    let preview_rows = 0u64
+    let preview_cols = 0u64
+    let list_start = content_top
+    let available = total_content
+    let list_cols = inner_width
+    let position = ""
+    let fraction = ""
+    if state.preview_visible && !config.preview.is_empty() {
+        for part in config.preview_window.replace(",", ":").split(":") {
+            if part == "up" || part == "down" || part == "left" || part == "right" {
+                position = part.clone()
+            } else if part.ends_with("%") || (std.num.parse_u64(part) ?? 0u64) > 0u64 {
+                fraction = part.clone()
+            }
+        }
+        if (position == "up" || position == "down") && total_content >= 6u64 {
+            preview_rows = std.num.min(total_content - 4u64, force_minimum(portion(fraction, total_content), total_content / 2u64))
+            preview_cols = inner_width
+            available = total_content - preview_rows - 1u64
+            if position == "up" {
+                list_start = content_top + preview_rows + 1u64
+            } else {
+                preview_top = content_top + available + 1u64
+            }
+        } else if inner_width >= 20u64 {
+            preview_cols = std.num.min(inner_width - 10u64, force_minimum(portion(fraction, inner_width), inner_width / 2u64))
+            preview_rows = total_content
+            list_cols = inner_width - preview_cols - 1u64
+            if position != "left" { preview_left = left + frame + list_cols + 1u64 }
+        }
+    }
+    let has_input = !config.no_input && available >= 2u64
+    let has_info = config.info != "hidden" && !config.info.starts_with("inline") && available >= 3u64
+    let input_rows = if has_input { 1u64 } else { 0u64 }
+    let info_rows = if has_info { 1u64 } else { 0u64 }
+    let header_rows = std.num.min(header.len(), available - input_rows - info_rows - 1u64)
+    let footer_rows = std.num.min(footer.len(), available - input_rows - info_rows - header_rows - 1u64)
+    let list_extent = available - input_rows - info_rows - header_rows - footer_rows
+    let list_step = std.num.min(config.gap, list_extent - 1u64) + 1u64
+    let list_rows = 1u64 + (list_extent - 1u64) / list_step
+    let reverse = config.layout == "reverse" || config.layout == "reverse-list" || config.reverse
+    let top_prompt = config.layout == "reverse" || (config.layout != "reverse-list" && config.reverse)
+    let prompt_row = rows
+    let info_row = rows
+    let header_top = list_start
+    let footer_top = list_start
+    let list_top = list_start
+    if top_prompt {
+        let leading_header = if config.header_first { header_rows } else { 0u64 }
+        if has_input { prompt_row = list_start + leading_header }
+        if has_info { info_row = list_start + leading_header + input_rows }
+        if !config.header_first { header_top = list_start + input_rows + info_rows }
+        list_top = list_start + header_rows + input_rows + info_rows
+        footer_top = list_top + list_extent
+    } else if config.layout == "reverse-list" {
+        list_top = list_start + header_rows
+        footer_top = list_top + list_extent
+        if has_info { info_row = list_start + available - input_rows - 1u64 }
+        if has_input { prompt_row = list_start + available - 1u64 }
+    } else {
+        list_top = list_start + footer_rows
+        let header_after_prompt = if config.header_first { header_rows } else { 0u64 }
+        if has_input { prompt_row = list_start + available - header_after_prompt - 1u64 }
+        if has_info { info_row = list_start + available - header_after_prompt - input_rows - 1u64 }
+        header_top = if config.header_first { list_start + available - header_rows } else { list_top + list_extent }
+    }
+    let list_left = if position == "left" && preview_cols > 0u64 && preview_rows == total_content { left + frame + preview_cols + 1u64 } else { left + frame }
+    Geometry {
+        rows, cols, content_top, total_content, list_top, list_rows, list_extent, list_step, list_cols, preview_top, preview_rows, preview_left, preview_cols,
+        left: list_left, width, header_top, header_rows, footer_top, footer_rows, prompt_row, info_row, has_info, border, reverse
+    }
+}
+
+// Candidate strings come from arbitrary streams. Only insert printable text into a frame.
+priv fn clipped(text: str, columns: u64, keep_right: bool) -> str {
+    let clean = ""
+    for c in text.chars() {
+        if c == 9u32 { clean.push("    ") }
+        else if c == 10u32 || c == 13u32 { clean.push(" ") }
+        else if c >= 32u32 && !(c >= 127u32 && c <= 159u32) { std.text.push_char(mut clean, c) }
+    }
+    if clean.str_width() <= columns { return clean }
+    let start = 0u64
+    let end = clean.len()
+    let cells = 0u64
+    if keep_right {
+        start = end
+        while start > 0u64 {
+            let next = clean.prev_grapheme(start)
+            let width = clean.str_width_range(next, start)
+            if cells + width > columns { break }
+            start = next
+            cells = cells + width
+        }
+    } else {
+        end = 0u64
+        while end < clean.len() {
+            let next = clean.next_grapheme(end)
+            let width = clean.str_width_range(end, next)
+            if cells + width > columns { break }
+            end = next
+            cells = cells + width
+        }
+    }
+    clean[start..end].clone()
+}
+
+priv fn move_to(mut frame: str, row: u64, col: u64, inline: bool) {
+    if inline {
+        frame.push("${ESC}8\r")
+        if row > 0u64 { frame.push("${ESC}[${row}B") }
+        if col > 0u64 { frame.push("${ESC}[${col}C") }
+    } else {
+        frame.push("${ESC}[${row + 1u64};${col + 1u64}H")
+    }
+}
+
+priv fn put(mut frame: str, row: u64, col: u64, text: str, inline: bool) {
+    move_to(mut frame, row, col, inline)
+    frame.push(text)
+}
+
+priv fn color(config: b4b.options.Config, element: str) -> str {
+    if config.no_color { return "" }
+    let seq = config.color.sequence(element)
+    if seq.is_empty() { "" } else { "${ESC}[${seq}m" }
+}
+
+priv fn painted(config: b4b.options.Config, element: str, text: str) -> str {
+    let style = color(config, element)
+    if style.is_empty() { text.clone() } else { "${style}${text}${RESET}" }
+}
+
+priv fn repeated(symbol: str, columns: u64) -> str {
+    let width = symbol.str_width()
+    let out = ""
+    if width > 0 {
+        for _ in 0..columns / width { out.push(symbol) }
+        for _ in 0..columns % width { out.push(" ") }
+    }
+    out
+}
+
+priv fn frame_chars(kind: str, unicode: bool) -> (str, str, str, str, str, str) {
+    if !unicode { return ("-", "|", "+", "+", "+", "+") }
+    match kind {
+        "sharp" => ("─", "│", "┌", "┐", "└", "┘"),
+        "bold" => ("━", "┃", "┏", "┓", "┗", "┛"),
+        "double" => ("═", "║", "╔", "╗", "╚", "╝"),
+        "dashed" => ("╌", "╎", "┌", "┐", "└", "┘"),
+        "block" => ("█", "█", "█", "█", "█", "█"),
+        "thinblock" => ("▁", "▏", "▁", "▁", "▔", "▔"),
+        _ => ("─", "│", "╭", "╮", "╰", "╯"),
+    }
+}
+
+priv fn draw_border(mut frame: str, shape: Geometry, config: b4b.options.Config, inline: bool) {
+    let (_, _, _, margin_left) = insets(config.margin, shape.rows, shape.cols)
+    let (_, _, _, pad_left) = insets(config.padding, shape.rows, shape.cols)
+    let left = std.num.min(margin_left + pad_left, shape.cols / 4u64)
+    let kind = border_kind(config)
+    let (h, v, tl, tr, bl, br) = frame_chars(kind, !config.no_unicode)
+    let top = shape.content_top - 1u64
+    let bottom = shape.content_top + shape.total_content
+    let inner = repeated(h, shape.width - 2u64)
+    let top_edge = kind != "vertical" && kind != "bottom" && kind != "left" && kind != "right"
+    let bottom_edge = kind != "vertical" && kind != "top" && kind != "left" && kind != "right" && kind != "line"
+    let left_edge = kind != "horizontal" && kind != "top" && kind != "bottom" && kind != "right" && kind != "line"
+    let right_edge = kind != "horizontal" && kind != "top" && kind != "bottom" && kind != "left" && kind != "line"
+    if top_edge {
+        let bar = if left_edge && right_edge { "${tl}${inner}${tr}" } else { repeated(h, shape.width) }
+        put(mut frame, top, left, painted(config, "border", bar), inline)
+    }
+    if bottom_edge {
+        let bar = if left_edge && right_edge { "${bl}${inner}${br}" } else { repeated(h, shape.width) }
+        put(mut frame, bottom, left, painted(config, "border", bar), inline)
+    }
+    if left_edge || right_edge {
+        let side = painted(config, "border", v)
+        for row in shape.content_top..bottom {
+            if left_edge { put(mut frame, row, left, side, inline) }
+            if right_edge { put(mut frame, row, left + shape.width - 1u64, side, inline) }
+        }
+    }
+    if !config.border_label.is_empty() && (if config.border_label_bottom { bottom_edge } else { top_edge }) {
+        let label = clipped(config.border_label, shape.width - 4u64, false)
+        let room = shape.width - label.str_width()
+        let pos = config.border_label_column
+        let column = if pos == 0 { room / 2 } else if pos > 0 {
+            std.num.min(pos.to_u64(), room - 1u64)
+        } else {
+            let right = std.num.min((-(pos + 1)).to_u64() + 1u64, room - 1u64)
+            room - right
+        }
+        let row = if config.border_label_bottom { bottom } else { top }
+        put(mut frame, row, left + column, painted(config, "label", label), inline)
+    }
+}
+
+priv fn visible_item(text: str, room: u64, config: b4b.options.Config) -> str {
+    let plain = clipped(text, room, config.keep_right)
+    if text.str_width() <= room || config.ellipsis.is_empty() || config.no_hscroll { return plain }
+    let ellipsis = clipped(config.ellipsis, room, false)
+    let body = clipped(text, room - ellipsis.str_width(), config.keep_right)
+    if config.keep_right { "${ellipsis}${body}" } else { "${body}${ellipsis}" }
+}
+
+priv fn draw_frame(fd: i32, inline: bool, shape: Geometry, items: Vec<str>, state: State, config: b4b.options.Config,
+                   header: Vec<str>, footer: Vec<str>) -> bool needs { std.os.Libc, b4b.search.DelimiterRegex } {
+    let frame = HIDE_CURSOR.clone()
+    for row in 0u64..shape.rows {
+        put(mut frame, row, 0u64, CLEAR_LINE, inline)
+    }
+    if shape.border { draw_border(mut frame, shape, config, inline) }
+    for row in 0u64..shape.header_rows {
+        put(mut frame, shape.header_top + row, shape.left, painted(config, "header", clipped(header[row], shape.list_cols, false)), inline)
+    }
+    for row in 0u64..shape.footer_rows {
+        put(mut frame, shape.footer_top + row, shape.left, painted(config, "footer", clipped(footer[row], shape.list_cols, false)), inline)
+    }
+    let pointer_width = std.num.max(1u64, config.pointer.str_width())
+    let marker_width = if config.multi { std.num.max(1u64, config.marker.str_width()) } else { 0u64 }
+    let prefix_width = pointer_width + marker_width + 1u64
+    let scrollbar = !config.no_scrollbar && !config.scrollbar.is_empty() && state.ranked.len() > shape.list_rows
+    let list_width = shape.list_cols - if scrollbar { 1u64 } else { 0u64 }
+    let pattern = b4b.matcher.parse(state.query, b4b.matcher.MatchOptions {
+        exact: config.exact, case_mode: config.case_mode, extended: config.extended,
+        literal: config.literal, scheme: config.scheme, algorithm: config.algorithm,
+    })
+    for row in 0u64..shape.list_rows {
+        let at = state.offset + row
+        if at >= state.ranked.len() { break }
+        let index = state.ranked[at]
+        let physical = row * shape.list_step
+        let target = if shape.reverse { shape.list_top + physical } else { shape.list_top + shape.list_extent - 1u64 - physical }
+        let active = at == state.focus
+        let line = ""
+        let dim = config.raw && !state.raw_matches.contains(index)
+        let base = color(config, if active { "current-bg" } else { "list-bg" })
+        if active { line.push(painted(config, "pointer", clipped(config.pointer, pointer_width, false))) }
+        else { for _ in 0u64..pointer_width { line.push(" ") } }
+        if config.multi {
+            if state.selected.contains(index) { line.push(painted(config, "marker", clipped(config.marker, marker_width, false))) }
+            else { for _ in 0u64..marker_width { line.push(" ") } }
+        }
+        line.push(" ")
+        let room = if list_width > prefix_width { list_width - prefix_width } else { 0u64 }
+        let shown = b4b.search.display(items[index], index, config)
+        let text = visible_item(shown, room, config)
+        line.push(base)
+        let emphasis = if active && base.is_empty() && !config.no_color { "\x1b[7m" } else { "" }
+        let fg = color(config, if active { "current-fg" } else if dim { "nomatch" } else { "list-fg" })
+        line.push(emphasis)
+        line.push(fg)
+        if dim && !config.no_color { line.push("\x1b[2m") }
+        let show_match = !config.no_color && !config.disabled && !dim && config.nth.is_empty() && text == shown && !state.query.is_empty()
+        if show_match && b4b.matcher.evaluate(pattern, text) is .Some(span) && span.start < span.end {
+            let mark = color(config, if active { "current-hl" } else { "hl" })
+            line.push(text[0..span.start])
+            line.push(if mark.is_empty() && !config.no_bold { "\x1b[1m" } else { mark })
+            line.push(text[span.start..span.end])
+            line.push(RESET)
+            line.push(base)
+            line.push(emphasis)
+            line.push(fg)
+            line.push(text[span.end..text.len()])
+        } else {
+            line.push(text)
+        }
+        if config.highlight_line && active && text.str_width() < room {
+            line.push(repeated(" ", room - text.str_width()))
+        }
+        if !config.no_color { line.push(RESET) }
+        put(mut frame, target, shape.left, line, inline)
+        if shape.list_step > 1 && at + 1 < state.ranked.len() && row + 1 < shape.list_rows && !config.gap_line.is_empty() {
+            let gap = clipped(config.gap_line, list_width, false)
+            let text = painted(config, "gap-line", repeated(gap, list_width))
+            for offset in 1..shape.list_step {
+                let gap_row = if shape.reverse { target + offset } else { target - offset }
+                put(mut frame, gap_row, shape.left, text, inline)
+            }
+        }
+    }
+    if scrollbar {
+        let extent = shape.list_extent
+        let total = state.ranked.len()
+        let length = std.num.max(1u64, extent * shape.list_rows / total)
+        let start = state.offset * (extent - length) / (total - shape.list_rows)
+        let thumb = if config.no_unicode && config.scrollbar == "│" { "|" } else { config.scrollbar[0..config.scrollbar.next_grapheme(0)].clone() }
+        for offset in start..start + length {
+            let row = if shape.reverse { shape.list_top + offset } else { shape.list_top + extent - 1u64 - offset }
+            put(mut frame, row, shape.left + shape.list_cols - 1u64, painted(config, "scrollbar", thumb), inline)
+        }
+    }
+    let info = "${state.match_count}/${items.len() - std.num.min(items.len(), config.header_lines)}"
+    if config.multi && !state.selected.is_empty() { info.push(" (${state.selected.len()})") }
+    if shape.has_info {
+        let at = if config.info == "right" && shape.list_cols > info.str_width() { shape.left + shape.list_cols - info.str_width() } else { shape.left }
+        put(mut frame, shape.info_row, at, painted(config, "info", clipped(info, shape.list_cols, false)), inline)
+    }
+    if shape.preview_rows > 0u64 {
+        let preview = state.preview_text.lines()
+        for row in 0u64..shape.preview_rows {
+            let at = state.preview_scroll + row
+            if at >= preview.len() { break }
+            put(mut frame, shape.preview_top + row, shape.preview_left, painted(config, "preview-fg", clipped(preview[at], shape.preview_cols, false)), inline)
+        }
+    }
+    if shape.prompt_row < shape.rows {
+        let prompt = clipped(config.prompt, shape.list_cols / 2u64, false)
+        let width = prompt.str_width()
+        let room = shape.list_cols - width - 1u64
+        let start = 0u64
+        while start < state.cursor && state.query.str_width_range(start, state.cursor) > room {
+            start = state.query.next_grapheme(start)
+        }
+        let value = if state.query.is_empty() { config.ghost.clone() } else { state.query[start..state.query.len()].clone() }
+        let line = painted(config, "prompt", prompt)
+        let value = clipped(value, room, false)
+        line.push(painted(config, if state.query.is_empty() { "ghost" } else { "query" }, value))
+        if config.info.starts_with("inline") && width + value.str_width() + info.str_width() + 3u64 < shape.list_cols {
+            line.push("  < ")
+            line.push(painted(config, "info", info))
+        }
+        put(mut frame, shape.prompt_row, shape.left, line, inline)
+        move_to(mut frame, shape.prompt_row, shape.left + width + state.query.str_width_range(start, state.cursor), inline)
+        frame.push(SHOW_CURSOR)
+    }
+    try { std.os.write_raw_all(fd, frame)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn read_byte(fd: i32, timeout_ms: i32) -> Option<u8> needs { std.os.Libc, std.sys.Clock } {
+    let byte = [0u8; 1]
+    for attempt in 0i32..=timeout_ms / 2i32 {
+        let count = try { std.os.Libc.read(fd, mut byte)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1i64 } else { 0i64 },
+        }
+        if count == 1i64 { return .Some(byte[0]) }
+        if count == 0i64 { return .None }
+        if attempt < timeout_ms / 2i32 { std.sys.Clock.sleep(std.time.millis(2i64)) }
+    }
+    .None
+}
+
+priv fn csi_key(seq: str) -> Key {
+    match seq {
+        "A" | "OA" => Key { name: "up" },
+        "B" | "OB" => Key { name: "down" },
+        "C" | "OC" => Key { name: "right" },
+        "D" | "OD" => Key { name: "left" },
+        "H" | "OH" | "1~" | "7~" => Key { name: "home" },
+        "F" | "OF" | "4~" | "8~" => Key { name: "end" },
+        "Z" => Key { name: "shift-tab" },
+        "3~" => Key { name: "delete" },
+        "5~" => Key { name: "page-up" },
+        "6~" => Key { name: "page-down" },
+        "1;2A" => Key { name: "shift-up" },
+        "1;2B" => Key { name: "shift-down" },
+        "1;3A" => Key { name: "alt-up" },
+        "1;3B" => Key { name: "alt-down" },
+        "1;3C" => Key { name: "alt-right" },
+        "1;3D" => Key { name: "alt-left" },
+        "1;5C" => Key { name: "ctrl-right" },
+        "1;5D" => Key { name: "ctrl-left" },
+        "OP" | "11~" => Key { name: "f1" },
+        "OQ" | "12~" => Key { name: "f2" },
+        "OR" | "13~" => Key { name: "f3" },
+        "OS" | "14~" => Key { name: "f4" },
+        "15~" => Key { name: "f5" },
+        "17~" => Key { name: "f6" },
+        "18~" => Key { name: "f7" },
+        "19~" => Key { name: "f8" },
+        "20~" => Key { name: "f9" },
+        "21~" => Key { name: "f10" },
+        "23~" => Key { name: "f11" },
+        "24~" => Key { name: "f12" },
+        "200~" => Key { name: "paste-start" },
+        "201~" => Key { name: "paste-end" },
+        _ => mouse_key(seq),
+    }
+}
+
+priv fn mouse_key(seq: str) -> Key {
+    if seq.starts_with("<") && seq.ends_with("M") {
+        let data = seq[1u64..seq.len() - 1u64].clone().split(";")
+        if data.len() == 3u64 {
+            let button = std.num.parse_u64(data[0]) ?? 255u64
+            let row = std.num.parse_u64(data[2]) ?? 0u64
+            match button {
+                0u64 => return Key { name: "left-click", row },
+                2u64 => return Key { name: "right-click", row },
+                64u64 => return Key { name: "scroll-up" },
+                65u64 => return Key { name: "scroll-down" },
+                _ => (),
+            }
+        }
+    }
+    Key { name: "" }
+}
+
+priv fn escape_key(fd: i32) -> Key needs { std.os.Libc, std.sys.Clock } {
+    let .Some(first) = read_byte(fd, 30i32) else { return Key { name: "esc" } }
+    if first == 91u8 || first == 79u8 {
+        let seq = ""
+        if first == 79u8 { seq.push("O") }
+        for _ in 0u64..32u64 {
+            let .Some(byte) = read_byte(fd, 30i32) else { break }
+            std.text.push_char(mut seq, std.text.Char(byte.to_u32()))
+            if byte >= 64u8 && byte <= 126u8 { return csi_key(seq) }
+        }
+        return Key { name: "" }
+    }
+    if first == 8u8 || first == 127u8 { return Key { name: "alt-backspace" } }
+    if first >= 32u8 && first <= 126u8 {
+        let name = "alt-"
+        std.text.push_char(mut name, std.text.Char(first.to_u32()))
+        return Key { name }
+    }
+    Key { name: "esc" }
+}
+
+priv fn read_key(fd: i32) -> Key needs { std.os.Libc, std.sys.Clock } {
+    let byte = [0u8; 1]
+    let count = try { std.os.Libc.read(fd, mut byte)? } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { 0i64 },
+    }
+    if count < 0i64 { return Key { name: "retry" } }
+    if count == 0i64 { return Key { name: "eof" } }
+    let byte = byte[0]
+    match byte {
+        0u8 => return Key { name: "ctrl-space" },
+        9u8 => return Key { name: "tab" },
+        10u8 => return Key { name: "ctrl-j" },
+        13u8 => return Key { name: "enter" },
+        27u8 => return escape_key(fd),
+        127u8 => return Key { name: "backspace" },
+        _ => (),
+    }
+    if byte >= 1u8 && byte <= 26u8 {
+        let name = "ctrl-"
+        std.text.push_char(mut name, std.text.Char(96u32 + byte.to_u32()))
+        return Key { name }
+    }
+    if byte < 32u8 { return Key { name: "" } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(byte)
+    let length = if byte < 128u8 { 1u64 } else if byte < 224u8 { 2u64 } else if byte < 240u8 { 3u64 } else { 4u64 }
+    for _ in 1u64..length {
+        let .Some(next) = read_byte(fd, 30i32) else { break }
+        bytes.push_byte(next)
+    }
+    let value = bytes.to_str() ?? ""
+    let name = if value == " " { "space" } else { value.clone() }
+    Key { name, text: value }
+}
+
+priv fn default_action(key: str, reverse: bool, history: bool) -> str {
+    match key {
+        "enter" => "accept",
+        "esc" | "ctrl-c" | "ctrl-g" | "ctrl-q" | "eof" => "abort",
+        "up" | "ctrl-k" | "scroll-up" => if reverse { "previous" } else { "next" },
+        "down" | "ctrl-j" | "scroll-down" => if reverse { "next" } else { "previous" },
+        "ctrl-p" => if history { "previous-history" } else { if reverse { "previous" } else { "next" } },
+        "ctrl-n" => if history { "next-history" } else { if reverse { "next" } else { "previous" } },
+        "alt-up" => "preview-up",
+        "alt-down" => "preview-down",
+        "page-up" => if reverse { "previous-page" } else { "next-page" },
+        "page-down" => if reverse { "next-page" } else { "previous-page" },
+        "tab" => "toggle+down",
+        "shift-tab" => "toggle+up",
+        "ctrl-space" => "toggle",
+        "backspace" | "ctrl-h" => "backward-delete-char",
+        "delete" => "delete-char",
+        "ctrl-d" => "delete-char/eof",
+        "ctrl-u" => "unix-line-discard",
+        "ctrl-w" => "unix-word-rubout",
+        "alt-backspace" => "backward-kill-word",
+        "alt-d" => "kill-word",
+        "ctrl-b" | "left" => "backward-char",
+        "ctrl-f" | "right" => "forward-char",
+        "ctrl-a" | "home" => "beginning-of-line",
+        "ctrl-e" | "end" => "end-of-line",
+        "alt-b" | "alt-left" | "ctrl-left" => "backward-word",
+        "alt-f" | "alt-right" | "ctrl-right" => "forward-word",
+        "alt-p" => "previous-history",
+        "alt-n" => "next-history",
+        "ctrl-y" => "yank",
+        "ctrl-l" => "clear-screen",
+        _ => "",
+    }
+}
+
+priv fn action_close(open: u8) -> u8 {
+    match open {
+        40u8 => 41u8,
+        91u8 => 93u8,
+        123u8 => 125u8,
+        60u8 => 62u8,
+        126u8 | 33u8 | 64u8 | 35u8 | 36u8 | 37u8 | 94u8 | 38u8 | 42u8 | 59u8 | 47u8 | 124u8 => open,
+        _ => 0u8,
+    }
+}
+
+// A colon argument consumes the remainder. Other argument forms protect list separators.
+priv fn split_actions(text: str, delimiter: u8) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let in_bindings = delimiter == 44u8
+    let in_key = in_bindings
+    let start = 0u64
+    let argument = 0u8
+    let depth = 0u64
+    let quote = 0u8
+    let escaped = false
+    for at in 0u64..text.len() {
+        let byte = text.byte(at)
+        if escaped { escaped = false; continue }
+        if byte == 92u8 && quote != 39u8 { escaped = true; continue }
+        if argument != 0u8 {
+            if argument == 41u8 {
+                if quote != 0u8 {
+                    if byte == quote { quote = 0u8 }
+                    continue
+                }
+                if byte == 34u8 || byte == 39u8 { quote = byte; continue }
+                if byte == 40u8 { depth = depth + 1u64; continue }
+                if byte == 41u8 && depth > 0u64 { depth = depth - 1u64; continue }
+            }
+            if byte == argument { argument = 0u8 }
+            continue
+        }
+        if byte == delimiter {
+            parts.push(text[start..at].clone())
+            start = at + 1u64
+            in_key = in_bindings
+            continue
+        }
+        if in_key {
+            if byte == 58u8 { in_key = false }
+            continue
+        }
+        if byte == 58u8 { break }
+        argument = action_close(byte)
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+@derive(std.Json)
+priv struct StatusItem {
+    index: u64,
+    text: str,
+    @std.Json(omit_empty)
+    positions: Vec<u64> = [],
+}
+
+@derive(std.Json)
+priv struct Status {
+    reading: bool = false,
+    progress: u64 = 100,
+    query: str,
+    position: u64,
+    sort: bool,
+    totalCount: u64,
+    matchCount: u64,
+    current: Option<StatusItem>,
+    matches: Vec<StatusItem>,
+    selected: Vec<StatusItem>,
+}
+
+priv fn status_item(index: u64, items: Vec<str>, config: b4b.options.Config) -> StatusItem {
+    StatusItem { index: index + config.source_offset, text: items[index].clone() }
+}
+
+priv fn status_json(offset: u64, limit: u64, state: State, items: Vec<str>, config: b4b.options.Config) -> str {
+    let matches = Vec.new<StatusItem>()
+    let selected = Vec.new<StatusItem>()
+    let from = std.num.min(offset, state.selected.len())
+    let until = from + std.num.min(limit, state.selected.len() - from)
+    for at in from..until { selected.push(status_item(state.selected[at], items, config)) }
+    let skipped = 0u64
+    for index in state.ranked {
+        if matches.len() >= limit { break }
+        if config.raw && !state.raw_matches.contains(index) { continue }
+        if skipped < offset { skipped = skipped + 1u64; continue }
+        matches.push(status_item(index, items, config))
+    }
+    let current = if state.focus < state.ranked.len() {
+        Option<StatusItem>.Some(status_item(state.ranked[state.focus], items, config))
+    } else { Option<StatusItem>.None }
+    std.json.encode(Status {
+        query: state.query.clone(), position: state.focus, sort: config.sort,
+        totalCount: items.len() - std.num.min(items.len(), config.header_lines),
+        matchCount: state.match_count, current, matches, selected,
+    })
+}
+
+priv fn bindings(specs: Vec<str>) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    for spec in specs {
+        for binding in split_actions(spec, 44u8) {
+            let at = binding.find(":") ?? binding.len()
+            if at >= binding.len() || at == 0u64 { continue }
+            let key = binding[0u64..at].clone()
+            let key = if key == "bspace" { "backspace" } else { key.clone() }
+            let action = binding[at + 1u64..binding.len()].clone()
+            result.insert(move key, move action)
+        }
+    }
+    result
+}
+
+priv fn move_focus(mut state: State, step: i64, cycle: bool) {
+    let len = state.ranked.len().to_i64()
+    if len == 0i64 { return }
+    let to = state.focus.to_i64() + step
+    state.focus = if to < 0i64 { if cycle { len.to_u64() - 1u64 } else { 0u64 } }
+        else if to >= len { if cycle { 0u64 } else { len.to_u64() - 1u64 } }
+        else { to.to_u64() }
+}
+
+priv fn scroll_focus(mut state: State, rows: u64, margin: u64) {
+    if state.ranked.is_empty() { state.offset = 0u64; return }
+    let buffer = std.num.min(margin, (rows - 1u64) / 2u64)
+    let minimum = if state.focus + buffer + 1u64 > rows { state.focus + buffer + 1u64 - rows } else { 0u64 }
+    let maximum = if state.focus > buffer { state.focus - buffer } else { 0u64 }
+    let last = if state.ranked.len() > rows { state.ranked.len() - rows } else { 0u64 }
+    state.offset = std.num.min(last, std.num.max(minimum, std.num.min(maximum, state.offset)))
+}
+
+priv fn toggle(mut state: State, max: u64, mode: str) {
+    if state.focus >= state.ranked.len() { return }
+    let current = state.ranked[state.focus]
+    let present = state.selected.contains(current)
+    if present && mode != "select" {
+        let next = Vec.new<u64>()
+        for item in state.selected {
+            if item != current { next.push(item) }
+        }
+        state.selected = move next
+    } else if !present && mode != "deselect" && (max == 0u64 || state.selected.len() < max) {
+        state.selected.push(current)
+    }
+}
+
+priv fn choose_many(mut state: State, max: u64, invert: bool) {
+    let original = Set.new<u64>()
+    for item in state.selected { let _ = original.insert(item) }
+    if invert {
+        let result = Vec.new<u64>()
+        let matching = Set.new<u64>()
+        for item in state.ranked { let _ = matching.insert(item) }
+        for item in state.selected {
+            if !matching.contains(item) { result.push(item) }
+        }
+        state.selected = move result
+    }
+    for item in state.ranked {
+        if max != 0u64 && state.selected.len() == max { break }
+        if !original.contains(item) { state.selected.push(item) }
+    }
+}
+
+priv fn word_separator(byte: u8, filepath: bool) -> bool {
+    byte <= 32u8 || (filepath && (byte == 47u8 || byte == 92u8))
+}
+
+priv fn word_forward(query: str, cursor: u64, filepath: bool) -> u64 {
+    let at = cursor
+    while at < query.len() && word_separator(query.byte(at), filepath) { at = query.next_grapheme(at) }
+    while at < query.len() && !word_separator(query.byte(at), filepath) { at = query.next_grapheme(at) }
+    at
+}
+
+priv fn word_backward(query: str, cursor: u64, filepath: bool) -> u64 {
+    let at = cursor
+    while at > 0u64 && word_separator(query.byte(at - 1u64), filepath) { at = query.prev_grapheme(at) }
+    while at > 0u64 && !word_separator(query.byte(at - 1u64), filepath) { at = query.prev_grapheme(at) }
+    at
+}
+
+priv fn edit(mut state: State, from: u64, until: u64, text: str) {
+    let query = state.query[0u64..from].clone()
+    query.push(text)
+    query.push(state.query[until..state.query.len()])
+    state.cursor = from + text.len()
+    state.query = move query
+}
+
+priv fn history_file(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if path.is_empty() { return Vec.new<str>() }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new<str>() }
+    let history = Vec.new<str>()
+    for line in text.lines() {
+        if !line.is_empty() { history.push(line.clone()) }
+    }
+    history
+}
+
+priv fn remember(state: State, config: b4b.options.Config) needs { std.sys.Fs } {
+    if config.history.is_empty() || state.query.is_empty() || config.history_size == 0u64 { return }
+    let history = history_file(config.history)
+    if !history.is_empty() && history[history.len() - 1u64] == state.query { return }
+    let first = if history.len() >= config.history_size { history.len() + 1u64 - config.history_size } else { 0u64 }
+    let text = ""
+    for at in first..history.len() {
+        text.push(history[at])
+        text.push("\n")
+    }
+    text.push(state.query)
+    text.push("\n")
+    let _ = std.sys.write_text(config.history, text) ?? ()
+}
+
+priv fn browse_history(mut state: State, previous: bool) {
+    if previous {
+        if state.history_at == 0u64 { return }
+        if state.history_at == state.history.len() { state.history_draft = state.query.clone() }
+        state.history_at = state.history_at - 1u64
+    } else {
+        if state.history_at == state.history.len() { return }
+        state.history_at = state.history_at + 1u64
+    }
+    state.query = if state.history_at == state.history.len() { state.history_draft.clone() }
+        else { state.history[state.history_at].clone() }
+    state.cursor = state.query.len()
+}
+
+priv fn quote_shell(word: str) -> str {
+    let result = "'"
+    result.push(word.replace("'", "'\"'\"'"))
+    result.push("'")
+    result
+}
+
+// Expand an argument template in a single pass, so candidate text is never rescanned.
+priv fn render_command(template: str, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config) -> str
+    needs { b4b.search.DelimiterRegex } {
+    let current_indices: Vec<u64> = if index is .Some(current) { [current] } else { [] }
+    let result = ""
+    let start = 0u64
+    let at = 0u64
+    while at < template.len() {
+        if template.byte(at) != 123u8 {
+            at = at + 1u64
+            continue
+        }
+        let close = template.find_from("}", at + 1u64) ?? template.len()
+        if close == template.len() { break }
+        let token = template[at + 1u64..close].clone()
+        if at > start && template.byte(at - 1u64) == 92u8 {
+            result.push(template[start..at - 1u64])
+            result.push(template[at..close + 1u64])
+            start = close + 1u64
+            at = start
+            continue
+        }
+        let all = token.starts_with("+")
+        let expression = if all { token[1u64..token.len()].clone() } else { token.clone() }
+        let substitute = expression.is_empty() || expression == "q" || expression == "n"
+            || (expression.byte(0u64) >= 48u8 && expression.byte(0u64) <= 57u8)
+            || expression.starts_with("-") || expression.starts_with("..")
+        if !substitute {
+            at = at + 1u64
+            continue
+        }
+        result.push(template[start..at])
+        if expression == "q" {
+            result.push(quote_shell(state.query))
+        } else {
+            let indices = if all && !state.selected.is_empty() { state.selected.view_of() } else { current_indices.view_of() }
+            let first = true
+            for id in indices {
+                if !first { result.push(" ") }
+                first = false
+                if expression == "n" {
+                    result.push(std.text.show(id + (if id < config.header_lines { 0u64 } else { config.source_offset })))
+                } else {
+                    let field = b4b.search.project(items[id], expression, config.delimiter)
+                    result.push(quote_shell(field))
+                }
+            }
+        }
+        start = close + 1u64
+        at = start
+    }
+    result.push(template[start..template.len()])
+    result
+}
+
+priv fn action_command(script: str, index: Option<u64>, items: Vec<str>, state: State, config: b4b.options.Config)
+    -> std.sys.Command needs { std.sys.Env } {
+    let cmd = b4b.shell.command(script, config.with_shell)
+    let overrides = Map.new<str, str>()
+    overrides.insert("FZF_QUERY", state.query.clone())
+    overrides.insert("FZF_PROMPT", config.prompt.clone())
+    overrides.insert("FZF_POINTER", config.pointer.clone())
+    overrides.insert("FZF_GHOST", config.ghost.clone())
+    overrides.insert("FZF_NTH", config.nth.clone())
+    overrides.insert("FZF_WITH_NTH", config.with_nth.clone())
+    overrides.insert("FZF_MATCH_COUNT", std.text.show(state.match_count))
+    overrides.insert("FZF_TOTAL_COUNT", std.text.show(items.len() - std.num.min(config.header_lines, items.len())))
+    overrides.insert("FZF_SELECT_COUNT", std.text.show(state.selected.len()))
+    overrides.insert("FZF_POS", std.text.show(if index.is_some() { state.focus + 1u64 } else { 0u64 }))
+    overrides.insert("FZF_INPUT_STATE", if config.no_input { "hidden" } else if config.disabled { "disabled" } else { "enabled" })
+    if state.listener_port > 0u64 { overrides.insert("FZF_PORT", std.text.show(state.listener_port)) }
+    if !state.listener_path.is_empty() { overrides.insert("FZF_SOCK", state.listener_path.clone()) }
+    if index is .Some(current) {
+        let item = items[current]
+        if item.len() <= 65536u64 && !item.contains("\x00") { overrides.insert("FZF_CURRENT_ITEM", item.clone()) }
+        if config.raw { overrides.insert("FZF_RAW", if state.raw_matches.contains(current) { "1" } else { "0" }) }
+    }
+    let environment = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? ""
+        if key.is_empty() || overrides.contains(key) || key == "FZF_CURRENT_ITEM" { continue }
+        let value = try { Option<str>.Some(entry.value.to_str()?) } catch { std.Malformed { .. } => Option<str>.None }
+        if value is .Some(contents) { environment.push("${key}=${contents}") }
+    }
+    for key in overrides.keys_view() {
+        let value = overrides.lookup(key) ?? ""
+        environment.push("${key}=${value}")
+    }
+    cmd.env = .Some(environment)
+    cmd
+}
+
+priv fn refresh_preview(mut state: State, items: Vec<str>, config: b4b.options.Config)
+    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    if config.preview.is_empty() || !state.preview_visible { return }
+    if state.focus >= state.ranked.len() {
+        state.preview_item = .None
+        state.preview_text = ""
+        return
+    }
+    let index = state.ranked[state.focus]
+    if state.preview_item is .Some(last) {
+        if last == index && state.preview_query == state.query && state.preview_selected == state.selected { return }
+    }
+    state.preview_item = .Some(index)
+    state.preview_query = state.query.clone()
+    state.preview_selected = state.selected.clone()
+    state.preview_scroll = 0u64
+    let command = render_command(config.preview, .Some(index), items, state, config)
+    let cmd = action_command(command, .Some(index), items, state, config)
+    cmd.timeout_ns = 2_000_000_000u64
+    state.preview_text = try {
+        let response = std.sys.Process.run_status(cmd)?
+        if response.stdout.is_empty() { response.stderr.clone() } else { response.stdout.clone() }
+    } catch { std.sys.IoError { .. } => "Preview command failed to start" }
+}
+
+priv fn terminate(move input: b4b.source.Input, state: State, key: str, status: u8) -> Selection {
+    let indices = Vec.new<u64>()
+    if status == 0u8 {
+        if !state.selected.is_empty() { indices = state.selected.clone() }
+        else if state.focus < state.ranked.len() { indices.push(state.ranked[state.focus]) }
+    }
+    let result = if status == 0u8 && indices.is_empty() && !state.emit_query { 1u8 } else { status }
+    Selection { input, query: state.query.clone(), indices, key: key.clone(), status: result, emit_query: state.emit_query }
+}
+
+priv fn command_action(action: str, name: str) -> Option<str> {
+    if !action.starts_with(name) || action.len() <= name.len() + 1u64 { return .None }
+    let start = name.len()
+    let open = action.byte(start)
+    if open == 58u8 { return .Some(action[start + 1u64..action.len()].clone()) }
+    let close = action_close(open)
+    if close == 0u8 || action.byte(action.len() - 1u64) != close { return .None }
+    .Some(action[start + 1u64..action.len() - 1u64].clone())
+}
+
+priv fn refilter(mut state: State, items: Vec<str>, config: b4b.options.Config)
+    needs { b4b.search.DelimiterRegex } {
+    let current = if config.track && state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let matches = b4b.search.rank(items, state.query, config)
+    state.match_count = matches.len()
+    state.results_changed = true
+    state.raw_matches.clear()
+    if config.raw {
+        for index in matches { let _ = state.raw_matches.insert(index) }
+        let skip = std.num.min(items.len(), config.header_lines)
+        state.ranked.clear()
+        for offset in 0u64..items.len() - skip {
+            let index = if config.tac { items.len() - 1u64 - offset } else { skip + offset }
+            state.ranked.push(index)
+        }
+    } else {
+        state.ranked = move matches
+    }
+    state.focus = 0u64
+    state.offset = 0u64
+    if current is .Some(index) {
+        for at in 0u64..state.ranked.len() {
+            if state.ranked[at] == index { state.focus = at; break }
+        }
+    }
+}
+
+priv fn shift_tail(mut state: State, dropped: u64, header: u64) {
+    if dropped == 0 { return }
+    let minimum = header + dropped
+    let marked = Vec.with_capacity<u64>(state.selected.len())
+    for item in state.selected {
+        if item >= minimum { marked.push(item - dropped) }
+    }
+    state.selected = move marked
+    let remaining = Vec.with_capacity<u64>(state.ranked.len())
+    let focus = 0u64
+    for at in 0..state.ranked.len() {
+        let item = state.ranked[at]
+        if item < minimum { continue }
+        if at == state.focus { focus = remaining.len() }
+        remaining.push(item - dropped)
+    }
+    state.ranked = move remaining
+    state.focus = focus
+    state.preview_item = .None
+}
+
+priv fn reload(mut source: b4b.source.Input, mut state: State, mut config: b4b.options.Config, template: str)
+    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let command = render_command(template, index, source.items, state, config)
+    let cmd = action_command(command, index, source.items, state, config)
+    let result = try { Option<std.sys.BytesOutput>.Some(std.sys.run_bytes(cmd, std.u64.MAX)?) }
+        catch { std.sys.IoError { .. } => Option<std.sys.BytesOutput>.None }
+    if result is .Some(output) {
+        let separator = if config.read0 { 0u8 } else { 10u8 }
+        let replacement = b4b.source.records(output.stdout, separator, config.ansi)
+        source = b4b.source.cap_input(move replacement, config.header_lines, config.tail)
+        config.source_offset = source.source_offset
+        state.input_changed = true
+        state.ranked.clear()
+        state.selected.clear()
+        state.preview_item = .None
+        refilter(mut state, source.items, config)
+    }
+}
+
+priv fn execute(tty: Terminal, source: b4b.source.Input, state: State, config: b4b.options.Config, template: str, silent: bool) -> bool
+    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let command = render_command(template, index, source.items, state, config)
+    if silent {
+        let cmd = action_command(command, index, source.items, state, config)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+        return true
+    }
+    restore_tty(tty.fd, tty.input, tty.inline_clear)
+    let command = "exec </dev/tty >/dev/tty 2>&1
+$command"
+    let cmd = action_command(command, index, source.items, state, config)
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+    std.os.term_enter(tty.input, tty.fd) == 0i32 && std.os.term_exit_step_for(tty.fd, 1i32, tty.setup, tty.cleanup) == 0i32
+}
+
+priv fn transform(template: str, source: b4b.source.Input, state: State, config: b4b.options.Config) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    let index = if state.focus < state.ranked.len() { Option<u64>.Some(state.ranked[state.focus]) } else { Option<u64>.None }
+    let script = render_command(template, index, source.items, state, config)
+    let cmd = action_command(script, index, source.items, state, config)
+    try {
+        let response = std.sys.Process.run(cmd)?
+        let end = response.stdout.len()
+        while end > 0u64 && (response.stdout.byte(end - 1u64) == 10u8 || response.stdout.byte(end - 1u64) == 13u8) {
+            end = end - 1u64
+        }
+        .Some(response.stdout[0u64..end].clone())
+    } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None }
+}
+
+priv fn run_actions(mut state: State, mut yank: str, actions: str, key: Key, shape: Geometry, mut config: b4b.options.Config,
+                    mut source: b4b.source.Input, tty: Terminal, remote: bool, split_chain: bool) -> Option<u8>
+    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    let chain: Vec<str> = if split_chain { split_actions(actions, 43u8) } else { [actions.clone()] }
+    let last_query = state.query.clone()
+    for action in chain {
+        let action = action.trim_start()
+        let cursor = state.cursor
+        let len = state.query.len()
+        let previous = if cursor > 0u64 { state.query.prev_grapheme(cursor) } else { cursor }
+        let next = if cursor < len { state.query.next_grapheme(cursor) } else { cursor }
+        let up_step = if shape.reverse { -1i64 } else { 1i64 }
+        match action {
+            "wait" => {
+                if state.query != last_query {
+                    refilter(mut state, source.items, config)
+                    state.results_from_remote = remote
+                    last_query = state.query.clone()
+                }
+            },
+            "accept" => return .Some(0u8),
+            "accept-or-print-query" => {
+                state.emit_query = state.ranked.is_empty() && state.selected.is_empty()
+                return .Some(0u8)
+            },
+            "accept-non-empty" => {
+                if !state.ranked.is_empty() || !state.selected.is_empty() { return .Some(0u8) }
+            },
+            "enable-search" | "disable-search" | "toggle-search" => {
+                config.disabled = action == "disable-search" || (action == "toggle-search" && !config.disabled)
+                refilter(mut state, source.items, config)
+            },
+            "toggle-raw" => {
+                config.raw = !config.raw
+                refilter(mut state, source.items, config)
+            },
+            "toggle-sort" => {
+                config.sort = !config.sort
+                refilter(mut state, source.items, config)
+            },
+            "abort" => return .Some(130u8),
+            "cancel" => {
+                if len == 0u64 { return .Some(130u8) }
+                edit(mut state, 0u64, len, "")
+            },
+            "clear-query" => edit(mut state, 0u64, len, ""),
+            "up" => move_focus(mut state, up_step, config.cycle),
+            "down" => move_focus(mut state, -up_step, config.cycle),
+            "previous" => move_focus(mut state, -1i64, config.cycle),
+            "next" => move_focus(mut state, 1i64, config.cycle),
+            "page-up" => move_focus(mut state, up_step * shape.list_rows.to_i64(), false),
+            "page-down" => move_focus(mut state, -up_step * shape.list_rows.to_i64(), false),
+            "previous-page" => move_focus(mut state, -shape.list_rows.to_i64(), false),
+            "next-page" => move_focus(mut state, shape.list_rows.to_i64(), false),
+            "first" | "top" => { state.focus = 0u64 },
+            "last" => { if !state.ranked.is_empty() { state.focus = state.ranked.len() - 1u64 } },
+            "toggle" | "select" | "deselect" => { if config.multi { toggle(mut state, config.multi_limit, action) } },
+            "deselect-all" | "clear-selection" => state.selected.clear(),
+            "select-all" | "toggle-all" => {
+                if config.multi { choose_many(mut state, config.multi_limit, action == "toggle-all") }
+            },
+            "toggle-preview" => { state.preview_visible = !state.preview_visible },
+            "show-preview" => { state.preview_visible = true },
+            "hide-preview" => { state.preview_visible = false },
+            "preview-up" => { if state.preview_scroll > 0u64 { state.preview_scroll = state.preview_scroll - 1u64 } },
+            "preview-down" => { if state.preview_scroll + 1u64 < state.preview_text.lines().len() { state.preview_scroll = state.preview_scroll + 1u64 } },
+            "preview-top" => { state.preview_scroll = 0u64 },
+            "next-history" => browse_history(mut state, false),
+            "previous-history" => browse_history(mut state, true),
+            "clear-screen" | "ignore" => (),
+            _ => {
+                if !remote {
+                    let load = command_action(action, "reload")
+                    let load = if load.is_some() { load.clone() } else { command_action(action, "reload-sync") }
+                    if load is .Some(command) {
+                        reload(mut source, mut state, mut config, command)
+                        continue
+                    }
+                    let silent = command_action(action, "execute-silent")
+                    let child = if silent.is_some() { silent.clone() } else { command_action(action, "execute") }
+                    if child is .Some(command) {
+                        if !execute(tty, source, state, config, command, silent.is_some()) { return .Some(2u8) }
+                        continue
+                    }
+                    if command_action(action, "transform-query") is .Some(command) {
+                        if transform(command, source, state, config) is .Some(query) {
+                            edit(mut state, 0u64, len, query)
+                        }
+                        continue
+                    }
+                    if command_action(action, "transform-prompt") is .Some(command) {
+                        if transform(command, source, state, config) is .Some(prompt) {
+                            config.prompt = prompt.clone()
+                        }
+                        continue
+                    }
+                }
+                if command_action(action, "change-prompt") is .Some(prompt) {
+                    config.prompt = prompt.clone()
+                    continue
+                }
+                if command_action(action, "change-ghost") is .Some(ghost) {
+                    config.ghost = ghost.clone()
+                    continue
+                }
+                if command_action(action, "pos") is .Some(position) && !state.ranked.is_empty() {
+                    let number = std.num.parse_i64(position) ?? 0i64
+                    let count = state.ranked.len().to_i64()
+                    let choice = if number < 0i64 { count + number } else { number - 1i64 }
+                    state.focus = std.num.clamp(choice, 0i64, count - 1i64).to_u64()
+                    continue
+                }
+                if command_action(action, "change-query") is .Some(query) {
+                    edit(mut state, 0u64, len, query)
+                    continue
+                }
+                if command_action(action, "append-query") is .Some(query) {
+                    edit(mut state, len, len, query)
+                    continue
+                }
+                if !remote && command_action(action, "change-preview") is .Some(preview) {
+                    config.preview = preview.clone()
+                    state.preview_item = .None
+                    continue
+                }
+                if config.no_input { continue }
+                match action {
+                    "backward-char" => { state.cursor = previous },
+                    "forward-char" => { state.cursor = next },
+                    "beginning-of-line" => { state.cursor = 0u64 },
+                    "end-of-line" => { state.cursor = len },
+                    "forward-word" => { state.cursor = word_forward(state.query, cursor, config.filepath_word) },
+                    "backward-word" => { state.cursor = word_backward(state.query, cursor, config.filepath_word) },
+                    "backward-delete-char" => edit(mut state, previous, cursor, ""),
+                    "delete-char" => edit(mut state, cursor, next, ""),
+                    "delete-char/eof" => {
+                        if len == 0u64 { return .Some(130u8) }
+                        edit(mut state, cursor, next, "")
+                    },
+                    "unix-line-discard" | "backward-kill-line" => {
+                        yank = state.query[0u64..cursor].clone()
+                        edit(mut state, 0u64, cursor, "")
+                    },
+                    "kill-line" => {
+                        yank = state.query[cursor..len].clone()
+                        edit(mut state, cursor, len, "")
+                    },
+                    "backward-kill-word" | "unix-word-rubout" => {
+                        let from = word_backward(state.query, cursor, config.filepath_word)
+                        yank = state.query[from..cursor].clone()
+                        edit(mut state, from, cursor, "")
+                    },
+                    "kill-word" => {
+                        let until = word_forward(state.query, cursor, config.filepath_word)
+                        yank = state.query[cursor..until].clone()
+                        edit(mut state, cursor, until, "")
+                    },
+                    "yank" => edit(mut state, cursor, cursor, yank),
+                    _ => {
+                        if action == "put" || (action.is_empty() && !key.text.is_empty()) {
+                            edit(mut state, cursor, cursor, key.text)
+                        }
+                    },
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn change_event(mut state: State, mut yank: str, before: str, handlers: Map<str, str>, shape: Geometry,
+                    mut config: b4b.options.Config, mut source: b4b.source.Input, tty: Terminal, remote: bool) -> Option<u8>
+    needs { std.os.Libc, std.os.TermExitBridge, std.sys.Env, std.sys.Process, b4b.search.DelimiterRegex } {
+    if state.query == before { return .None }
+    if handlers.lookup("change") is .Some(action) {
+        let event = Key { name: "change" }
+        let status = run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, remote, true)
+        if status.is_some() { return status }
+    }
+    refilter(mut state, source.items, config)
+    state.results_from_remote = remote
+    .None
+}
+
+pub fn interactive(move source: b4b.source.Input, config: b4b.options.Config, header_lines: Vec<str>, mut live: b4b.stream.Stream) -> Selection
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.search.DelimiterRegex } {
+    provide { ExitBridge, WaitBridge } {
+        interactive_tty(move source, config.clone(), header_lines, mut live)
+    }
+}
+
+priv fn interactive_tty(move source: b4b.source.Input, move config: b4b.options.Config, header_lines: Vec<str>, mut live: b4b.stream.Stream) -> Selection
+    needs { std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, b4b.search.DelimiterRegex } {
+    let tty = try { std.os.open("/dev/tty", std.os.O_RDWR, 0u32)? } catch {
+        std.os.Errno { .. } => return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 },
+    }
+    let fd = std.os.into_raw(move tty)
+    defer close_tty(fd)
+    let input = try { std.os.open("/dev/tty", std.os.O_RDWR | std.os.O_NONBLOCK, 0u32)? } catch {
+        std.os.Errno { .. } => return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 },
+    }
+    let input = std.os.into_raw(move input)
+    defer close_tty(input)
+    if std.os.term_enter(input, fd) != 0i32 {
+        return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 }
+    }
+    let inline = !config.height.is_empty() && config.height != "100%"
+    let launch_size = display_size(fd)
+    let reserved = screen_height(config, force_minimum(launch_size.rows.to_u64(), 24u64), source.items.len())
+    let on = HIDE_CURSOR.clone()
+    let off = RESET.clone()
+    off.push(SHOW_CURSOR)
+    let inline_clear = ""
+    if inline {
+        for _ in 1u64..reserved { on.push("\r\n") }
+        if reserved > 1u64 { on.push("${ESC}[${reserved - 1u64}A") }
+        on.push("\r${ESC}7")
+        if !config.no_clear {
+            inline_clear.push("${ESC}8\r${ESC}[J")
+        } else {
+            inline_clear.push("${ESC}8")
+            if reserved > 1u64 { inline_clear.push("${ESC}[${reserved - 1u64}B") }
+            inline_clear.push("\r\n")
+        }
+    } else if !config.no_clear {
+        on.push(ENTER_ALT)
+        off.push(LEAVE_ALT)
+    }
+    on.push(ENABLE_PASTE)
+    off.push(DISABLE_PASTE)
+    if !inline && !config.no_mouse {
+        on.push(ENABLE_MOUSE)
+        off.push(DISABLE_MOUSE)
+    }
+    let tty = Terminal { fd, input, setup: on, cleanup: off, inline_clear }
+    defer restore_tty(fd, input, tty.inline_clear)
+    if std.os.term_exit_step_for(fd, 1i32, tty.setup, tty.cleanup) != 0i32 {
+        return Selection { input: source, query: config.query.clone(), indices: Vec.new<u64>(), key: "", status: 2u8 }
+    }
+    let server = b4b.listener.Listener.inactive()
+    if !config.listen.is_empty() {
+        let api_key = std.sys.Env.var("FZF_API_KEY") ?? ""
+        match b4b.listener.open(config.listen, api_key) {
+            .Ok(bound) => { server = move bound },
+            .Err(error) => return Selection { input: source, query: config.query.clone(), indices: [], key: "", status: 2u8, error },
+        }
+    }
+    defer b4b.listener.close(move server)
+    let query = config.query.clone()
+    let history = history_file(config.history)
+    let history_at = history.len()
+    let cursor = query.len()
+    let state = State {
+        query, cursor, ranked: Vec.new<u64>(), history, history_at, selected: Vec.new<u64>(),
+        preview_visible: !config.preview_window.contains("hidden"), listener_port: server.port, listener_path: server.path.clone(),
+    }
+    refilter(mut state, source.items, config)
+    let header = if config.header.is_empty() { Vec.new<str>() } else { config.header.lines() }
+    for index in 0u64..header_lines.len() { header.push(b4b.search.display(header_lines[index], index, config)) }
+    let footer = if config.footer.is_empty() { Vec.new<str>() } else { config.footer.lines() }
+    let handlers = bindings(config.bindings)
+    let expected = config.expect.split(",")
+    let yank = ""
+    let redraw = true
+    let started = false
+    let loaded = false
+    let use_stream = !live.done
+    loop {
+        let size = display_size(fd)
+        let cols = force_minimum(size.cols.to_u64(), 80u64)
+        let rows = if inline { reserved } else { force_minimum(size.rows.to_u64(), 24u64) }
+        if state.input_changed && use_stream {
+            b4b.stream.stop(mut live)
+            use_stream = false
+        }
+        let incoming = started && use_stream && b4b.stream.pump(mut live, mut source)
+        if live.failed {
+            let result = terminate(move source, state, "", 2u8)
+            result.error = "could not read standard input"
+            return result
+        }
+        if incoming {
+            if config.tail > 0 {
+                source = b4b.source.cap_input(move source, config.header_lines, config.tail)
+                let dropped = source.source_offset - config.source_offset
+                shift_tail(mut state, dropped, config.header_lines)
+                config.source_offset = source.source_offset
+            }
+            refilter(mut state, source.items, config)
+            redraw = true
+        }
+        if state.input_changed || (incoming && config.header_lines > 0) {
+            header = if config.header.is_empty() { Vec.new<str>() } else { config.header.lines() }
+            for index in 0u64..std.num.min(config.header_lines, source.items.len()) {
+                header.push(b4b.search.display(source.items[index], index, config))
+            }
+            state.input_changed = false
+        }
+        let shape = geometry(rows, cols, config, state, header, footer)
+        if !started || (!loaded && (!use_stream || live.done)) {
+            let name = if !started { "start" } else { "load" }
+            if !started { started = true } else { loaded = true; state.results_changed = true }
+            if handlers.lookup(name) is .Some(action) {
+                let event = Key { name }
+                let before = state.query.clone()
+                if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, false, true) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+                if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, false) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+            }
+            continue
+        }
+        if state.results_changed {
+            state.results_changed = false
+            let remote = state.results_from_remote
+            state.results_from_remote = false
+            let count = state.match_count
+            let before = state.query.clone()
+            for name in ["result", if loaded { "result-final" } else { "" }, if count == 0u64 { "zero" } else if count == 1u64 { "one" } else { "" }] {
+                if name.is_empty() { continue }
+                let .Some(action) = handlers.lookup(name) else { continue }
+                let event = Key { name: name.clone() }
+                if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, remote, true) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+            }
+            if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, remote) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+            if state.results_changed || state.input_changed { redraw = true; continue }
+        }
+        scroll_focus(mut state, shape.list_rows, config.scroll_off)
+        refresh_preview(mut state, source.items, config)
+        if redraw && !draw_frame(fd, inline, shape, source.items, state, config, header, footer) { return terminate(move source, state, "", 2u8) }
+        if !config.listen.is_empty() {
+            let actions = b4b.listener.poll(mut server) { (offset: u64, limit: u64) -> str => status_json(offset, limit, state, source.items, config) }
+            if !actions.is_empty() {
+                let before = state.query.clone()
+                let event = Key { name: "http" }
+                for action in actions {
+                    if run_actions(mut state, mut yank, action, event, shape, mut config, mut source, tty, true, false) is .Some(status) {
+                        if status == 0u8 { remember(state, config) }
+                        return terminate(move source, state, "", status)
+                    }
+                }
+                if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, true) is .Some(status) {
+                    if status == 0u8 { remember(state, config) }
+                    return terminate(move source, state, "", status)
+                }
+                if state.results_changed { state.results_from_remote = true }
+                redraw = true
+                continue
+            }
+        }
+        let waiting_for_input = use_stream && !live.done
+        let timeout = if waiting_for_input { 30_000_000i64 } else if config.listen.is_empty() { -1i64 } else { 50_000_000i64 }
+        let ready = std.os.term_wait_for(input, input, fd, timeout)
+        if ready < 0i32 {
+            if ready == -std.os.EINTR { continue }
+            return terminate(move source, state, "", 2u8)
+        }
+        redraw = (ready & 2i32) != 0i32
+        if (ready & 1i32) == 0i32 { continue }
+        let key = read_key(input)
+        if key.name == "retry" {
+            std.sys.Clock.sleep(std.time.millis(8i64))
+            continue
+        }
+        redraw = true
+        if key.name == "paste-start" { state.paste = true; continue }
+        if key.name == "paste-end" { state.paste = false; continue }
+        let before = state.query.clone()
+        if state.paste && !config.no_input {
+            let cursor = state.cursor
+            let text = if key.name == "enter" || key.name == "ctrl-j" || key.name == "tab" { " " } else { key.text.clone() }
+            edit(mut state, cursor, cursor, text)
+        } else if (key.name == "left-click" || key.name == "right-click") && !inline {
+            if key.row > shape.list_top && key.row <= shape.list_top + shape.list_extent {
+                let physical = key.row - shape.list_top - 1u64
+                let oriented = if shape.reverse { physical } else { shape.list_extent - physical - 1u64 }
+                let at = state.offset + oriented / shape.list_step
+                if oriented % shape.list_step == 0 && at < state.ranked.len() {
+                    state.focus = at
+                    if key.name == "right-click" && config.multi { toggle(mut state, config.multi_limit, "toggle") }
+                }
+            }
+        } else if !key.name.is_empty() && expected.contains(key.name) {
+            remember(state, config)
+            return terminate(move source, state, key.name, 0u8)
+        } else {
+            let action = handlers.lookup(key.name) ?? default_action(key.name, shape.reverse, !config.history.is_empty())
+            if run_actions(mut state, mut yank, action, key, shape, mut config, mut source, tty, false, true) is .Some(status) {
+                if status == 0u8 { remember(state, config) }
+                return terminate(move source, state, "", status)
+            }
+        }
+        if change_event(mut state, mut yank, before, handlers, shape, mut config, mut source, tty, false) is .Some(status) {
+            if status == 0u8 { remember(state, config) }
+            return terminate(move source, state, "", status)
+        }
+    }
+}

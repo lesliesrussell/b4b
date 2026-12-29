@@ -1,0 +1,6 @@
+Package {
+    name: "b4b"
+    version: "0.1.0"
+    entry: "b4b.main"
+    ffi: Ffi { symbols: ["exit", "regcomp", "regexec", "regfree"] }
+}

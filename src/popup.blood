@@ -1,0 +1,188 @@
+namespace b4b.popup
+
+pub struct Geometry {
+    pub x: str,
+    pub y: str,
+    pub width: str,
+    pub height: str,
+    pub native_border: bool,
+}
+
+priv fn dimension(text: str) -> Option<str> {
+    if text.is_empty() { return .Some("") }
+    if text.ends_with("%") {
+        let raw = text[0..text.len() - 1]
+        let n = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .None }
+        if !(n >= 0.0 && n <= 100.0) { return .None }
+        let whole = std.num.max(1u64, n.to_u64())
+        return .Some("$whole%")
+    }
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 2147483647u64 { return .None }
+    let cells = std.num.max(1u64, n)
+    .Some("$cells")
+}
+
+pub fn geometry(value: str) -> Option<Geometry> {
+    if value.is_empty() { return .None }
+    let terms = value.split(",")
+    let side: str = match terms[0] {
+        "center" | "top" | "bottom" | "left" | "right" => terms[0].clone(),
+        _ => "center",
+    }
+    let start = if terms[0] == side { 1u64 } else { 0u64 }
+    let sizes = Vec.new<str>()
+    let native_border = false
+    for i in start..terms.len() {
+        let item = terms[i]
+        if item == "border-native" {
+            if native_border { return .None }
+            native_border = true
+        } else {
+            if sizes.len() == 2 {
+                if item.is_empty() && i + 1 == terms.len() { break }
+                return .None
+            }
+            if i == 0 && item.is_empty() { return .None }
+            let .Some(size) = dimension(item) else { return .None }
+            sizes.push(size.clone())
+        }
+    }
+    let first = if sizes.len() >= 1 && !sizes[0].is_empty() { sizes[0].clone() } else { "50%" }
+    let width = first.clone()
+    let height = first.clone()
+    if side == "left" || side == "right" { height = "100%" }
+    if side == "top" || side == "bottom" {
+        width = "100%"
+        if sizes.len() == 2 { width = first.clone() }
+    }
+    if sizes.len() == 2 && !sizes[1].is_empty() { height = sizes[1].clone() }
+
+    let x = match side {
+        "left" => "0",
+        "right" => "R",
+        _ => "C",
+    }
+    let y = match side {
+        "top" => "0",
+        "bottom" => "#{client_height}",
+        _ => "C",
+    }
+    .Some(Geometry { x, y, width, height, native_border })
+}
+
+priv fn quote(word: str) -> str {
+    let escaped = word.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn save_stdin(path: str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let chunk = std.bytes.Bytes.with_capacity(32768)
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        try { std.os.write_all(fd, chunk)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        chunk.clear()
+    }
+}
+
+priv fn copy_stdout(path: str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let buffer = Vec.filled<u8>(32768, 0)
+    loop {
+        let count = try { fd.read(mut buffer.items.slice_mut(0, 32768))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        if count == 0 { break }
+        std.sys.Stdio.write_out(buffer.view_of()[0..count])?
+    }
+}
+
+priv fn child_script(executable: str, args: Vec<str>, input: str, output: str, status: str,
+    add_border: bool) -> str needs { std.sys.Env } {
+    let script = "umask 077\nexport B4B_POPUP_CHILD=1\n"
+    let inherited: Vec<str> = [
+        "FZF_DEFAULT_COMMAND", "FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE", "FZF_API_KEY",
+        "PATH", "SHELL", "NO_COLOR", "LANG", "LC_ALL", "LC_CTYPE",
+    ]
+    for name in inherited {
+        if std.sys.Env.var(name) is .Some(value) {
+            let escaped = quote(value)
+            script.push("export $name=$escaped\n")
+        } else {
+            script.push("unset $name\n")
+        }
+    }
+    script.push(quote(executable))
+    for arg in args {
+        script.push(" ")
+        script.push(quote(arg))
+    }
+    script.push(" --no-popup --no-height")
+    if add_border { script.push(" --border") }
+    if !input.is_empty() {
+        script.push(" < ")
+        script.push(quote(input))
+    }
+    script.push(" > ")
+    script.push(quote(output))
+    script.push("\ncode=$$?\nprintf '%s\\n' \"$$code\" > ")
+    script.push(quote(status))
+    script.push("\nexit \"$$code\"\n")
+    script
+}
+
+priv fn read_status(path: str) -> Option<i32> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let status = try { std.num.parse_i64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if status < 0 || status > 255 { return .None }
+    .Some(status.to_i32())
+}
+
+/// Returns None when the caller should run in its existing terminal.
+pub fn run(args: Vec<str>, config: b4b.options.Config) -> Option<i32>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError } {
+    if config.popup.is_empty() || config.filter.is_some() ||
+        (std.sys.Env.var("TMUX") ?? "").is_empty() ||
+        (std.sys.Env.var("B4B_POPUP_CHILD") ?? "") == "1" {
+        return .None
+    }
+    let .Some(layout) = geometry(config.popup) else { return .Some(2) }
+    let executable = try { std.os.self_path()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "b4b executable") }
+    let cwd = std.sys.Fs.resolve(".")?
+    // TempDir creates a private 0700 directory and owns its removal.
+    let scratch = std.r#test.TempDir.with_prefix("b4b-popup")?
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    let input = if std.sys.Stdio.is_tty(0) { "" } else { scratch.join("input")? }
+    let output = scratch.join("output")?
+    let status = scratch.join("status")?
+    let runner = scratch.join("run")?
+    if !input.is_empty() { save_stdin(input)? }
+    let add_border = !layout.native_border && !config.border_explicit && config.style != "full"
+    std.sys.write_text(runner, child_script(executable, args, input, output, status, add_border))?
+
+    let tmux = std.sys.command("tmux")
+    tmux.args = ["display-popup", "-E", "-d", cwd, "-w", layout.width.clone(), "-h", layout.height.clone(),
+        "-x", layout.x.clone(), "-y", layout.y.clone()]
+    if !layout.native_border { tmux.args.push("-B") }
+    if std.sys.Env.var("TMUX_PANE") is .Some(pane) {
+        if !pane.is_empty() {
+            tmux.args.push("-t")
+            tmux.args.push(pane.clone())
+        }
+    }
+    tmux.args.push("/bin/sh")
+    tmux.args.push(runner.clone())
+
+    let result = std.sys.run_bytes(tmux, 65536)?
+    if read_status(status) is .Some(code) {
+        copy_stdout(output)?
+        return .Some(code)
+    }
+    if !result.stderr.is_empty() {
+        std.sys.Stdio.write_err_bytes(result.stderr)?
+        return .Some(2)
+    }
+    if result.status is .Code { code: 0 } { return .Some(130) }
+    .Some(2)
+}

@@ -1,0 +1,92 @@
+namespace b4b.template
+
+pub struct Part {
+    pub text: str,
+    pub field: bool,
+}
+
+priv fn range_byte(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || byte == 44 || byte == 45 || byte == 46
+}
+
+pub fn range_syntax(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        if !range_byte(value.byte(index)) { return false }
+    }
+    true
+}
+
+priv fn field_index(value: str) -> bool {
+    if value.is_empty() || value.starts_with("+") { return false }
+    let n = try { std.num.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    n != 0
+}
+
+pub fn valid_range(value: str) -> bool {
+    if !range_syntax(value) { return false }
+    for term in value.split(",") {
+        let limits = term.split("..")
+        if limits.len() == 1 {
+            if !field_index(limits[0]) { return false }
+        } else if limits.len() != 2 ||
+            (!limits[0].is_empty() && !field_index(limits[0])) ||
+            (!limits[1].is_empty() && !field_index(limits[1])) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn placeholder_end(value: str, start: u64) -> u64 {
+    if start + 1 < value.len() && value.byte(start) == 110 && value.byte(start + 1) == 125 {
+        return start + 1
+    }
+    let end = start
+    while end < value.len() && range_byte(value.byte(end)) {
+        end += 1
+    }
+    if end > start && end < value.len() && value.byte(end) == 125 { end } else { start }
+}
+
+pub fn parse(expression: str) -> Vec<Part> {
+    let parts = Vec.new<Part>()
+    if range_syntax(expression) {
+        parts.push(Part { text: expression.clone(), field: true })
+        return parts
+    }
+    let at = 0u64
+    let literal_start = 0u64
+    while at < expression.len() {
+        if expression.byte(at) != 123 {
+            at += 1
+            continue
+        }
+        let end = placeholder_end(expression, at + 1)
+        if end == at + 1 {
+            at += 1
+            continue
+        }
+        if literal_start < at {
+            parts.push(Part { text: expression[literal_start..at].clone(), field: false })
+        }
+        parts.push(Part { text: expression[at + 1..end].clone(), field: true })
+        at = end + 1
+        literal_start = at
+    }
+    if literal_start < expression.len() {
+        parts.push(Part { text: expression[literal_start..expression.len()].clone(), field: false })
+    }
+    parts
+}
+
+pub fn validate(expression: str) -> Option<str> {
+    if range_syntax(expression) {
+        if valid_range(expression) { return .None }
+        return .Some("invalid format: $expression")
+    }
+    for part in parse(expression) {
+        if part.field { return .None }
+    }
+    .Some("template should include at least 1 placeholder: $expression")
+}

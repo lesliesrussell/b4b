@@ -1,0 +1,261 @@
+namespace b4b.style
+
+priv struct Paint {
+    pub color: str = "",
+    pub attributes: Vec<str> = [],
+}
+
+pub struct Palette {
+    pub base: str = "",
+    priv paints: Map<str, Paint> = Map.new<str, Paint>(),
+}
+
+pub fn Palette.new() -> Palette {
+    Palette {}
+}
+
+priv fn element_name(name: str) -> str {
+    match name {
+        "fg+" => "current-fg",
+        "bg+" => "current-bg",
+        "hl+" => "current-hl",
+        "input-fg" => "query",
+        "header-fg" => "header",
+        "footer-fg" => "footer",
+        _ => name.clone(),
+    }
+}
+
+priv fn valid_element(name: str) -> bool {
+    match name {
+        "fg" | "bg" | "preview-fg" | "preview-bg" | "hl" | "gutter" | "query" |
+        "disabled" | "info" | "border" | "prompt" | "pointer" | "marker" |
+        "spinner" | "header" | "footer" | "separator" | "scrollbar" |
+        "preview-scrollbar" | "label" | "preview-label" | "preview-border" |
+        "list-fg" | "list-bg" | "list-border" | "list-label" | "input-bg" |
+        "input-border" | "input-label" | "header-bg" | "header-border" |
+        "header-label" | "footer-bg" | "footer-border" | "footer-label" |
+        "selected-fg" | "selected-bg" | "selected-hl" | "ghost" | "gap-line" |
+        "current-fg" | "current-bg" | "current-hl" | "alt-bg" | "alt-gutter" |
+        "nth" | "nomatch" => true,
+        _ => false,
+    }
+}
+
+priv fn is_background(name: str) -> bool {
+    name == "bg" || name.ends_with("-bg") || name == "gutter" || name == "alt-gutter"
+}
+
+priv fn named_color(token: str) -> i64 {
+    match token {
+        "black" => 0,
+        "red" => 1,
+        "green" => 2,
+        "yellow" => 3,
+        "blue" => 4,
+        "magenta" => 5,
+        "cyan" => 6,
+        "white" => 7,
+        "bright-black" | "gray" | "grey" => 8,
+        "bright-red" => 9,
+        "bright-green" => 10,
+        "bright-yellow" => 11,
+        "bright-blue" => 12,
+        "bright-magenta" => 13,
+        "bright-cyan" => 14,
+        "bright-white" => 15,
+        _ => -2,
+    }
+}
+
+priv fn indexed_color(index: i64, background: bool) -> str {
+    if index == -1 { return if background { "49" } else { "39" } }
+    if index < 8 {
+        let sgr = if background { index + 40 } else { index + 30 }
+        return "$sgr"
+    }
+    if index < 16 {
+        let sgr = if background { index + 92 } else { index + 82 }
+        return "$sgr"
+    }
+    let mode: u64 = if background { 48 } else { 38 }
+    "$mode;5;$index"
+}
+
+priv fn hex_digit(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 { return .Some((byte - 48).to_u64()) }
+    if byte >= 97 && byte <= 102 { return .Some((byte - 97 + 10).to_u64()) }
+    .None
+}
+
+priv fn hex_pair(value: str, at: u64) -> Option<u64> {
+    let .Some(upper) = hex_digit(value.byte(at)) else { return .None }
+    let .Some(lower) = hex_digit(value.byte(at + 1)) else { return .None }
+    .Some(upper * 16 + lower)
+}
+
+priv fn color_code(token: str, background: bool) -> Option<str> {
+    if token.starts_with("#") {
+        if token.len() != 7 { return .None }
+        let .Some(r) = hex_pair(token, 1) else { return .None }
+        let .Some(g) = hex_pair(token, 3) else { return .None }
+        let .Some(b) = hex_pair(token, 5) else { return .None }
+        let mode: u64 = if background { 48 } else { 38 }
+        return .Some("$mode;2;$r;$g;$b")
+    }
+    let named = named_color(token)
+    if named >= 0 { return .Some(indexed_color(named, background)) }
+    let number = try { std.num.parse_i64(token)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if number < -1 || number > 255 { return .None }
+    .Some(indexed_color(number, background))
+}
+
+priv fn attribute(token: str) -> str {
+    match token {
+        "bold" => "1",
+        "dim" => "2",
+        "italic" => "3",
+        "underline" => "4",
+        "underline-double" => "4:2",
+        "underline-curly" => "4:3",
+        "underline-dotted" => "4:4",
+        "underline-dashed" => "4:5",
+        "blink" => "5",
+        "reverse" => "7",
+        "strikethrough" => "9",
+        _ => "",
+    }
+}
+
+priv fn apply_entry(mut p: Palette, entry: str) -> bool {
+    if entry == "dark" || entry == "light" || entry == "base16" || entry == "16" || entry == "bw" {
+        p.base = if entry == "16" { "base16" } else { entry.clone() }
+        p.paints = Map.new<str, Paint>()
+        return true
+    }
+    let tokens = entry.split(":")
+    let element = element_name(tokens[0])
+    if tokens.len() < 2 || !valid_element(element) { return false }
+    let paint = match p.paints.lookup(element) {
+        .Some(previous) => previous,
+        .None => Paint {},
+    }
+    let background = is_background(element)
+    for index in 1..tokens.len() {
+        let token = tokens[index]
+        if token.is_empty() { continue }
+        if token == "regular" {
+            paint.attributes.clear()
+            if !background { paint.attributes.push("0") }
+        } else if token == "strip" {
+            if element != "nth" { paint.color = indexed_color(-1, background) }
+        } else {
+            let attr = attribute(token)
+            if !attr.is_empty() {
+                if !background && !paint.attributes.contains(attr) { paint.attributes.push(move attr) }
+            } else if color_code(token, background) is .Some(color) {
+                if element == "nth" { return false }
+                paint.color = color.clone()
+            } else {
+                return false
+            }
+        }
+    }
+    p.paints.insert(move element, move paint)
+    true
+}
+
+pub fn Palette.apply(mut p: Palette, spec: str) -> Option<str> {
+    let normalized = spec.lower().replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    for group in normalized.split(",") {
+        for entry in group.split(" ") {
+            if !entry.is_empty() && !apply_entry(mut p, entry) {
+                return .Some("invalid color specification: $entry")
+            }
+        }
+    }
+    .None
+}
+
+priv fn scheme_color(base: str, element: str) -> i64 {
+    if base == "dark" {
+        match element {
+            "current-bg" => 236,
+            "current-fg" => 254,
+            "hl" | "selected-hl" => 108,
+            "current-hl" => 151,
+            "prompt" => 110,
+            "spinner" => 148,
+            "pointer" => 161,
+            "marker" => 168,
+            "info" => 144,
+            "header" | "footer" => 109,
+            "border" | "scrollbar" | "separator" => 59,
+            _ => -2,
+        }
+    } else if base == "light" {
+        match element {
+            "current-bg" => 251,
+            "current-fg" => 237,
+            "hl" | "selected-hl" => 66,
+            "current-hl" => 23,
+            "prompt" => 25,
+            "spinner" => 65,
+            "pointer" | "marker" => 161,
+            "info" => 101,
+            "header" | "footer" => 31,
+            "border" | "scrollbar" | "separator" => 145,
+            _ => -2,
+        }
+    } else if base == "base16" {
+        match element {
+            "current-bg" => 8,
+            "current-fg" => 15,
+            "hl" | "selected-hl" | "spinner" => 2,
+            "current-hl" => 10,
+            "prompt" => 4,
+            "pointer" => 1,
+            "marker" => 5,
+            "info" => 3,
+            "header" | "footer" => 6,
+            _ => -2,
+        }
+    } else {
+        -2
+    }
+}
+
+priv fn inherited_element(element: str) -> str {
+    match element {
+        "list-fg" | "preview-fg" | "current-fg" | "selected-fg" => "fg",
+        "list-bg" | "preview-bg" | "input-bg" | "header-bg" | "footer-bg" |
+        "current-bg" | "selected-bg" => "bg",
+        "current-hl" | "selected-hl" => "hl",
+        "preview-border" | "list-border" | "header-border" | "input-border" |
+        "footer-border" | "scrollbar" | "preview-scrollbar" | "separator" | "gap-line" => "border",
+        "preview-label" | "list-label" | "header-label" | "input-label" | "footer-label" => "label",
+        "disabled" | "ghost" => "query",
+        _ => "",
+    }
+}
+
+pub fn Palette.monochrome(p: Palette) -> bool {
+    p.base == "bw" && p.paints.is_empty()
+}
+
+pub fn Palette.sequence(p: Palette, name: str) -> str {
+    let element = element_name(name)
+    let inherited = inherited_element(element)
+    let paint = p.paints.lookup(element) ?? (p.paints.lookup(inherited) ?? Paint {})
+    let color = paint.color.clone()
+    if color.is_empty() {
+        let index = scheme_color(p.base, element)
+        if index >= -1 { color = indexed_color(index, is_background(element)) }
+    }
+    let out = std.text.join(paint.attributes, ";")
+    if !color.is_empty() {
+        if !out.is_empty() { out.push(";") }
+        out.push(color)
+    }
+    out
+}

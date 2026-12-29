@@ -1,0 +1,44 @@
+namespace b4b.popup
+
+test "popup positions, percentages, and native borders" {
+    let center = geometry("center,60%")
+    assert center.is_some()
+    if center is .Some(g) {
+        assert g.width == "60%"
+        assert g.height == "60%"
+        assert g.x == "C"
+        assert g.y == "C"
+        assert !g.native_border
+    }
+
+    let side = geometry("left,22,border-native")
+    assert side.is_some()
+    if side is .Some(g) {
+        assert g.width == "22"
+        assert g.height == "100%"
+        assert g.x == "0"
+        assert g.native_border
+    }
+
+    let bottom = geometry("bottom,30%,25%")
+    assert bottom.is_some()
+    if bottom is .Some(g) {
+        assert g.width == "30%"
+        assert g.height == "25%"
+    }
+    assert geometry("center,101%").is_none()
+    assert geometry("center,border-native,border-native").is_none()
+}
+
+test "tmux alias with attached operand and disabling override" {
+    let enabled = b4b.options.parse_args(["--tmux=right,40%"])
+    assert enabled.is_ok()
+    if enabled is .Ok(config) { assert config.popup == "right,40%" }
+    let disabled = b4b.options.parse_args(["--popup", "--no-tmux"])
+    assert disabled.is_ok()
+    if disabled is .Ok(config) { assert config.popup.is_empty() }
+}
+
+test "shell quoting keeps apostrophes and metacharacters literal" {
+    assert quote("a'b\n$$;") == "'a'\\''b\n$$;'"
+}

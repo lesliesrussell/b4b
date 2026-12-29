@@ -1,0 +1,133 @@
+namespace b4b.stream
+
+priv const STDIN: i32 = 0
+priv const CHUNKS_PER_PUMP: u64 = 8
+
+pub struct Stream {
+    pub done: bool
+    pub failed: bool
+    priv original_flags: Option<i32>
+    priv delimiter: u8
+    priv ansi: bool
+    priv pending: std.bytes.Bytes
+}
+
+pub fn Stream.inactive() -> Stream {
+    Stream { done: true, failed: false, original_flags: .None, delimiter: 10, ansi: false, pending: std.bytes.Bytes.new() }
+}
+
+priv fn file_flags(command: i32, value: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let attempt: std.os.Attempt<i32> = try {
+            .Done(std.os.Libc.fcntl(STDIN, command, value)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(attempt)? is .Some(result) { return result }
+    }
+}
+
+pub fn open(config: b4b.options.Config) -> Option<Stream> needs { std.os.Libc, std.sys.Stdio } {
+    if config.sync || std.sys.Stdio.is_tty(STDIN) { return .None }
+    if std.os.target() != .MacOs && std.os.target() != .Linux { return .None }
+    let flags = try { file_flags(std.os.F_GETFL, 0)? } catch { std.os.Errno { .. } => { return .None } }
+    let original_flags: Option<i32> = .None
+    if (flags & std.os.O_NONBLOCK) == 0 {
+        let _ = try { file_flags(std.os.F_SETFL, flags | std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => { return .None } }
+        original_flags = .Some(flags)
+    }
+    let delimiter = if config.read0 { 0u8 } else { 10u8 }
+    .Some(Stream { done: false, failed: false, original_flags, delimiter, ansi: config.ansi, pending: std.bytes.Bytes.new() })
+}
+
+priv fn restore(flags: Option<i32>) needs { std.os.Libc } {
+    if flags is .Some(original) {
+        let _ = try { file_flags(std.os.F_SETFL, original)? } catch { std.os.Errno { .. } => 0 }
+    }
+}
+
+pub fn close(move stream: Stream) needs { std.os.Libc } {
+    restore(stream.original_flags)
+}
+
+pub fn stop(mut stream: Stream) needs { std.os.Libc } {
+    restore(stream.original_flags)
+    stream.original_flags = .None
+    stream.pending.clear()
+    stream.done = true
+}
+
+priv fn feed(mut stream: Stream, mut input: b4b.source.Input, chunk: [u8]) {
+    let start: u64 = 0
+    for at in 0..chunk.len() {
+        if chunk[at] != stream.delimiter { continue }
+        let record = chunk[start..at]
+        if stream.pending.is_empty() {
+            b4b.source.append_record(mut input, record, stream.ansi)
+        } else {
+            stream.pending.push_bytes(record)
+            b4b.source.append_record(mut input, stream.pending, stream.ansi)
+            stream.pending.clear()
+        }
+        start = at + 1
+    }
+    if start < chunk.len() { stream.pending.push_bytes(chunk[start..chunk.len()]) }
+}
+
+priv fn finish(mut stream: Stream, mut input: b4b.source.Input, failed: bool) needs { std.os.Libc } {
+    if !failed && !stream.pending.is_empty() {
+        b4b.source.append_record(mut input, stream.pending, stream.ansi)
+    }
+    stop(mut stream)
+    stream.failed = failed
+}
+
+// Borrow stdin for the duration of each poll. Ownership remains with the
+// process, so closing a Stream restores its flags without closing fd 0.
+pub fn pump(mut stream: Stream, mut input: b4b.source.Input) -> bool needs { std.os.Libc } {
+    if stream.done { return false }
+    let before = input.items.len()
+    let fd = std.os.from_raw(STDIN)
+    let buf: [u8; 32_768] = [0; 32_768]
+    for _ in 0..CHUNKS_PER_PUMP {
+        let count = try { std.os.read(fd, mut buf)?.to_i64() } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { finish(mut stream, mut input, true) }
+                -1i64
+            },
+        }
+        if count < 0 { break }
+        if count == 0 {
+            finish(mut stream, mut input, false)
+            break
+        }
+        feed(mut stream, mut input, buf[0..count.to_u64()])
+    }
+    let _ = std.os.into_raw(move fd)
+    input.items.len() != before
+}
+
+test "stream spans chunks and preserves empty zero-delimited records" {
+    let stream = Stream { done: false, failed: false, original_flags: .None, delimiter: 0, ansi: true, pending: std.bytes.Bytes.new() }
+    let input = b4b.source.Input {}
+    feed(mut stream, mut input, [65u8, 0u8, 0u8, 27u8, 91u8, 51u8])
+    assert input.items.len() == 2
+    assert input.items[0] == "A"
+    assert input.items[1] == ""
+    feed(mut stream, mut input, [49u8, 109u8, 66u8, 255u8, 0u8, 67u8])
+    assert input.items.len() == 3
+    assert input.items[2] == "B�"
+    assert stream.pending.len() == 1
+    assert stream.pending.view_of()[0] == 67
+}
+
+test "stream waits for a complete UTF-8 record" {
+    let stream = Stream { done: false, failed: false, original_flags: .None, delimiter: 10, ansi: false, pending: std.bytes.Bytes.new() }
+    let input = b4b.source.Input {}
+    feed(mut stream, mut input, [195u8])
+    assert input.items.is_empty()
+    feed(mut stream, mut input, [169u8, 10u8])
+    assert input.items.len() == 1
+    assert input.items[0] == "é"
+    assert stream.pending.is_empty()
+}
