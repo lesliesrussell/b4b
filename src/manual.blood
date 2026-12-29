@@ -89,11 +89,11 @@ HTTP CONTROL
     Send the key in the X-API-Key header.
 
 BENCHMARKS
-    Against fzf 0.74.5 on an Apple M3, b4b had the lower median in
-    6 of 10 filter workloads. Million-row fuzzy matching took 352.92 ms
-    versus 479.13 ms. The largest remaining gaps were the zero-match
-    extended query (26.15 ms versus 15.17 ms) and the unsorted exact
-    stream (57.40 ms versus 35.62 ms). All outputs and exit codes matched.
+    On an Apple M3, b4b had the lower median in all 10 measured
+    filter workloads against fzf 0.74.5. Million-row fuzzy matching
+    took 352.73 ms versus 550.92 ms. The narrowest lead was
+    single-worker fuzzy at 84.77 ms versus 88.92 ms. Output bytes
+    and exit status matched in every case.
 
     Full results, methodology, and reproduction instructions:
     https://lesliesrussell.github.io/b4b/#benchmarks
