@@ -42,6 +42,7 @@ struct Term {
     prefix: bool
     suffix: bool
     boundary: bool
+    ascii_needle: str
 }
 
 pub struct Query {
@@ -118,7 +119,12 @@ fn parse_term(text: str, options: MatchOptions) -> Option<Term> {
     if insensitive {
         for ch in mut pattern { ch = lower_scalar(ch) }
     }
-    .Some(Term { pattern, inverse, insensitive, normalize, fuzzy, prefix, suffix, boundary })
+    let raw = text[start..end]
+    let ascii_needle = if !fuzzy && !prefix && !suffix && !boundary && std.text.is_ascii(raw) {
+        let owned = raw.clone()
+        if insensitive { std.text.ascii_lower_str(owned) } else { move owned }
+    } else { "" }
+    .Some(Term { pattern, inverse, insensitive, normalize, fuzzy, prefix, suffix, boundary, ascii_needle })
 }
 
 fn split_terms(text: str) -> Vec<str> {
@@ -383,9 +389,8 @@ fn fuzzy_single(term: Term, letters: Vec<Letter>, size: u64, backward: bool) -> 
     result
 }
 
-fn trace_run(cells: Vec<Run>, letters: Vec<Letter>, size: u64, rows: u64, end: u64,
+fn trace_run(cells: Vec<Run>, letters: Vec<Letter>, size: u64, columns: u64, rows: u64, end: u64,
              mut marks: Vec<Region>, mark: bool) -> Option<u64> {
-    let columns = letters.len()
     let row = rows - 1
     let col = end - 1
     let preferred = true
@@ -428,6 +433,17 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
     }
     if starts.len() != width { return .None }
 
+    // A scoring path must finish on the final query character.
+    while !matches_at(term, width - 1, letters[length - 1], false) { length -= 1 }
+
+    let scalars = Vec.with_capacity<u32>(length - starts[0])
+    for at in starts[0]..length {
+        let letter = letters[at]
+        let scalar = if term.insensitive && letter.kind == 5 { letter.lower } else { letter.scalar }
+        if term.normalize && scalar >= 128 { scalar = normal_scalar(scalar) }
+        scalars.push(scalar)
+    }
+
     // Each row adds one query character. Each column scores the best run
     // through that position, including the cost of skipping the last letter.
     let previous = Vec.filled<Run>(length, EMPTY_RUN)
@@ -440,6 +456,8 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
         let left = EMPTY_RUN
         let any = false
         let start = starts[i]
+        let wanted = term.pattern[i]
+        let first = starts[0]
         if trace { for _ in 0..start { cells.push(EMPTY_RUN) } }
         for j in start..length {
             let result = EMPTY_RUN
@@ -448,7 +466,7 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
                 let cost = if left.streak > 0 { 3 } else { 1 }
                 result = Run { score: std.num.max(0, left.score - cost), start: left.start, bonus: 0, streak: 0 }
             }
-            if matches_at(term, i, letter, false) {
+            if scalars[j - first] == wanted {
                 if i == 0 {
                     if initial == std.u64.MAX { initial = letter.offset }
                     result = Run { score: 16 + 2 * letter.bonus, start: letter.offset, bonus: letter.bonus, streak: 1 }
@@ -481,7 +499,7 @@ priv fn fuzzy_match(term: Term, letters: Vec<Letter>, size: u64, algorithm: i32,
         current = move swap
     }
 
-    let start = if trace && end > 0 && trace_run(cells, letters, size, width, end, mut marks, mark) is .Some(at) {
+    let start = if trace && end > 0 && trace_run(cells, letters, size, length, width, end, mut marks, mark) is .Some(at) {
         letters[at].offset
     } else { best.start }
     .Some(Match { score: best.score, start, end: byte_offset(letters, end, size), first_start: if trace { start } else { initial } })
@@ -543,8 +561,45 @@ fn evaluate_scans(query: Query, inputs: [Scan], mut marks: Vec<Region>, mark: bo
     .Some(total)
 }
 
+// This rejects only definite mismatches. A non-ASCII byte can signal
+// a Unicode whitespace rune or a character that normalizes to the suffix.
+priv fn rejects_ascii_suffix(query: Query, candidate: str) -> bool {
+    for group in query.groups {
+        if group.len() != 1 { continue }
+        let term = group[0]
+        if term.inverse || !term.suffix { continue }
+        let last = term.pattern[term.pattern.len() - 1]
+        if last >= 128 || whitespace(last) { continue }
+        let end = candidate.len()
+        while end > 0 {
+            let byte = candidate.byte(end - 1)
+            if byte >= 128 { break }
+            if !whitespace(byte.to_u32()) {
+                let scalar = if term.insensitive { std.text.ascii_lower(byte) } else { byte }
+                if scalar.to_u32() != last { return true }
+                break
+            }
+            end -= 1
+        }
+    }
+    false
+}
+
+pub fn exists(query: Query, candidate: str) -> bool {
+    if query.groups.len() == 1 && query.groups[0].len() == 1 {
+        let term = query.groups[0][0]
+        if !term.ascii_needle.is_empty() && std.text.is_ascii(candidate) {
+            let found = if term.insensitive { std.text.ascii_lower_str(candidate).contains(term.ascii_needle) }
+                        else { candidate.contains(term.ascii_needle) }
+            return found != term.inverse
+        }
+    }
+    evaluate(query, candidate).is_some()
+}
+
 pub fn evaluate(query: Query, candidate: str) -> Option<Match> {
     if query.groups.is_empty() { return .Some(EMPTY_MATCH) }
+    if rejects_ascii_suffix(query, candidate) { return .None }
     let unused = Vec.new<Region>()
     evaluate_scans(query, [Scan { letters: scan(candidate, query.scheme), size: candidate.len(), start: 0 }], mut unused, false)
 }

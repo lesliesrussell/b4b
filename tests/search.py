@@ -91,6 +91,15 @@ def unicode_cases():
             yield data, (mode, "-f", query)
 
 
+def fast_path_cases():
+    text = "alpha\nALPHA\nálpha\nalphá\nalpha \npha　\nbeta\n"
+    for query in ("alpha", "ALPHA", "!alpha", "pha$", "pha$ | beta", "!pha$"):
+        yield text.encode(), ("--no-sort", "--exact", "-f", query)
+    rows = "id|||Alpha|tail\nid|Álpha||tail\nid||beta|text\n".encode()
+    for delimiter in ("[|]+", "[|]+?"):
+        yield rows, ("--delimiter=" + delimiter, "--nth=2", "--accept-nth=1,2", "-f", "alpha")
+
+
 def parallel_cases():
     rows = (
         f"{index % 17}/{value}/{index}"
@@ -151,7 +160,7 @@ def main():
     total = failures = 0
     for data, flags in (
         *ranking_cases(), *field_cases(), *boundary_cases(), *unicode_cases(),
-        *parallel_cases(), *benchmark_cases(),
+        *fast_path_cases(), *parallel_cases(), *benchmark_cases(),
     ):
         total += 1
         expected = run(reference, flags, data, environment)

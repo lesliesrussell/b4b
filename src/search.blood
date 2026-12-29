@@ -288,7 +288,7 @@ pub fn pattern(query: str, config: b4b.options.Config, backward: bool) -> b4b.ma
 pub fn matches(s: str, index: u64, config: b4b.options.Config, query: b4b.matcher.Query) -> bool {
     if b4b.matcher.is_empty(query) { return true }
     let terms = search_terms(config.nth)
-    if config.with_nth.is_empty() && terms.is_empty() { return b4b.matcher.evaluate(query, s).is_some() }
+    if config.with_nth.is_empty() && terms.is_empty() { return b4b.matcher.exists(query, s) }
     let delimiter = prepare(config.delimiter)
     if config.with_nth.is_empty() { return evaluate_fields(s, terms, delimiter, query).is_some() }
     let shown = transform(s, config.with_nth, delimiter, source_index(index, config), false)
@@ -350,9 +350,11 @@ priv fn rank_batch(items: Vec<str>, plan: RankPlan, header: u64, begin: u64, lim
     let indices = Vec.new<u64>()
     for offset in begin..limit {
         let index = if plan.config.tac { items.len() - 1 - offset } else { header + offset }
-        let text = if plan.projected {
+        let projected = if plan.projected {
             transform(items[index], plan.config.with_nth, plan.delimiter, source_index(index, plan.config), false)
-        } else { items[index].clone() }
+        } else { "" }
+        let text: view str = if plan.projected { projected[0..projected.len()] }
+                             else { items[index][0..items[index].len()] }
         if evaluate_fields(text, plan.terms, plan.delimiter, plan.pattern) is .Some(found) {
             if plan.config.sort && plan.pattern.has_positive {
                 let start = std.num.min(found.start, text.len())

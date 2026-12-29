@@ -413,6 +413,7 @@ priv enum Op {
 pub struct Regex {
     priv code: Vec<Op>,
     priv classes: Vec<CharacterClass>,
+    priv repeat_class: Option<u64>,
 }
 
 priv fn emit(mut code: Vec<Op>, op: Op) -> u64 {
@@ -513,7 +514,13 @@ pub fn compile(pattern: str) -> Option<Regex> {
     let code = Vec.new<Op>()
     if !compile_node(mut code, parser.nodes, root) { return .None }
     code.push(.Accept)
-    .Some(Regex { code, classes: parser.classes })
+    let repeat_class: Option<u64> = .None
+    if code.len() == 3 {
+        if code[0] is .Character(id) && code[1] is .Fork { preferred: 0, alternate: 2 } {
+            repeat_class = .Some(id)
+        }
+    }
+    .Some(Regex { code, classes: parser.classes, repeat_class })
 }
 
 priv fn builtin_fits(name: str, scalar: u32) -> bool {
@@ -674,7 +681,7 @@ pub struct SearchScratch {
 }
 
 pub fn scratch(regex: Regex) -> SearchScratch {
-    let capacity = regex.code.len()
+    let capacity = if regex.repeat_class.is_some() { 0u64 } else { regex.code.len() }
     SearchScratch {
         current: Vec.with_capacity<Thread>(capacity),
         next: Vec.with_capacity<Thread>(capacity),
@@ -684,8 +691,27 @@ pub fn scratch(regex: Regex) -> SearchScratch {
     }
 }
 
+priv fn repeated_class(class: CharacterClass, text: str, start: u64) -> Option<Match> {
+    let begin = start
+    let at = start
+    while at < text.len() {
+        let byte = text.byte(at)
+        let (scalar, width) = if byte < 128 { (byte.to_u32(), 1u64) } else {
+            let decoded = std.text.decode_char(text, at)
+            (codepoint(decoded.c), decoded.len)
+        }
+        if !class_fits(class, scalar) {
+            if begin < at { return .Some(Match { start: begin, end: at }) }
+            begin += width
+        }
+        at += width
+    }
+    if begin < at { .Some(Match { start: begin, end: at }) } else { .None }
+}
+
 pub fn find_next(regex: Regex, text: str, start: u64, mut work: SearchScratch) -> Option<Match> {
     if start > text.len() { return .None }
+    if regex.repeat_class is .Some(id) { return repeated_class(regex.classes[id], text, start) }
     if work.seen.len() != regex.code.len() { work.seen = Vec.filled<bool>(regex.code.len(), false) }
     work.current.clear()
     work.next.clear()
